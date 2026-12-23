@@ -1,0 +1,145 @@
+namespace jam
+
+test "January 2027 starts Friday and ends Sunday" {
+    assert weekday(1) == 4
+    assert weekday(31) == 6
+    for d in 1..31u64 { assert weekday(d + 1) == (weekday(d) + 1) % 7 }
+}
+
+test "clock shows minutes seconds and hundredths" {
+    assert clock(0.0) == "00:00.00"
+    assert clock(65.25) == "01:05.25"
+}
+
+// A 1000 pt wide timeline showing 30 seconds, with one 6 s clip and one 3 s clip.
+priv fn sample_day() -> Studio {
+    let clips: Vec<Clip> = [
+        Clip { sample: 0, start: 3.0, length: 6.0, lane: 0, mute: false }
+        Clip { sample: 1, start: 12.0, length: 3.0, lane: 1, mute: false }
+    ]
+    let samples: Vec<Sample> = []
+    for n in [6.0f64, 3.0] {
+        let peaks: Vec<f32> = []
+        for _ in 0..512u64 { peaks.push(0.5) }
+        samples.push(Sample { length: n, peaks: move peaks })
+    }
+    Studio { lanes: 2, end: 15.0, clips: move clips, samples: move samples }
+}
+priv fn frame(s: Studio) -> Grid { grid(s, SIDE + LABEL + GUTTER + 1000.0, 780.0) }
+
+test "points on the timeline find clips and times" {
+    let s = sample_day()
+    let g = frame(s)
+    assert g.w == 1000.0
+    assert hit(s, g, 200.0, RULER + 10.0) is .Some(0)
+    assert hit(s, g, 450.0, RULER + LANE + 10.0) is .Some(1)
+    assert hit(s, g, 450.0, RULER + 10.0) is .None
+    assert hit(s, g, 200.0, 5.0) is .None
+    assert t_of(s, g, 500.0) == 15.0
+    assert spot(s, g, 100.0, RULER + LANE * 1.5, false).lane == 1
+}
+
+test "a clip drags to a new time and lane, and a small wobble does not move it" {
+    let s = sample_day()
+    let g = frame(s)
+    s.snap = false
+    s.drag = .Some(Drag { from_bin: false, i: 0, length: 6.0, grab: 2.0, at: 3.0, x: 166.0, y: 50.0 })
+    carry(mut s, spot(s, g, 168.0, 51.0, false))
+    assert s.drag is .Some(d) && !d.moved
+    carry(mut s, spot(s, g, 500.0, RULER + LANE * 1.5, false))
+    assert s.drag is .Some(e) && e.moved && e.at == 13.0 && e.lane == 1
+    // Never before zero, never past the spare lane.
+    carry(mut s, spot(s, g, -50.0, 700.0, false))
+    assert s.drag is .Some(f) && f.at == 0.0 && f.lane == 2
+}
+
+test "snapping catches clip edges and the playhead, and leaves the rest alone" {
+    let s = sample_day()
+    s.head = 20.37
+    assert snapped(s, 9.05, 3.0, .Some(1)) == 9.0
+    assert snapped(s, 20.3, 3.0, .Some(1)) == 20.37
+    // The end of a 6 s clip meets the playhead.
+    assert gap(snapped(s, 14.4, 6.0, .Some(0)) + 6.0, 20.37) < 0.0001
+    assert snapped(s, 16.5, 3.0, .Some(1)) == 16.5
+}
+
+test "zoom keeps the time under the pointer still" {
+    let s = sample_day()
+    zoom(mut s, 0.5, 10.0)
+    assert s.span == 15.0 && s.left == 5.0
+    zoom(mut s, 0.0001, 10.0)
+    assert s.span == MIN_SPAN
+}
+
+// Pointer positions are f32, so times derived from them are not exact.
+priv fn near(a: f64, b: f64) -> bool { gap(a, b) < 0.00001 }
+
+test "the loop region is drawn, resized and moved from its strip" {
+    let s = sample_day()
+    let g = frame(s)
+    s.snap = false
+    assert grip_at(s, g, 100.0) is .New
+    loop_grab(mut s, .New, spot(s, g, 400.0, 5.0, false))
+    loop_move(mut s, spot(s, g, 401.0, 5.0, false))
+    assert s.loop_b == 0.0
+    // Drawing right to left works too.
+    loop_move(mut s, spot(s, g, 200.0, 5.0, false))
+    assert near(s.loop_a, 6.0) && near(s.loop_b, 12.0)
+    s.loop_drag = .None
+    assert grip_at(s, g, 201.0) is .Start
+    assert grip_at(s, g, 399.0) is .End
+    assert grip_at(s, g, 300.0) is .Whole
+
+    loop_grab(mut s, .Whole, spot(s, g, 300.0, 5.0, false))
+    loop_move(mut s, spot(s, g, 500.0, 5.0, false))
+    assert near(s.loop_a, 12.0) && near(s.loop_b, 18.0)
+    loop_cancel(mut s)
+    assert near(s.loop_a, 6.0) && near(s.loop_b, 12.0)
+
+    // An end cannot cross the other.
+    loop_grab(mut s, .End, spot(s, g, 400.0, 5.0, false))
+    loop_move(mut s, spot(s, g, 0.0, 5.0, false))
+    assert near(s.loop_a, 6.0) && near(s.loop_b, 6.0 + MIN_LOOP)
+}
+
+test "looped playback starts inside or ahead of the region" {
+    let s = sample_day()
+    s.loop_a = 4.0
+    s.loop_b = 20.0
+    s.head = 16.0
+    assert start_point(s) == 0.0
+    s.loop_on = true
+    assert start_point(s) == 16.0
+    s.head = 20.0
+    assert start_point(s) == 4.0
+    s.head = 1.0
+    assert start_point(s) == 1.0
+}
+
+test "a day's status follows the date until one is chosen" {
+    assert dated_status(4, 5, false) == PAST_DUE
+    assert dated_status(4, 5, true) == PAST_DUE
+    assert dated_status(5, 5, true) == CURRENT
+    assert dated_status(6, 5, false) == UPCOMING
+    assert dated_status(6, 5, true) == IN_PROGRESS
+    // Outside January 2027.
+    assert dated_status(1, 0, false) == UPCOMING
+    assert dated_status(31, 32, false) == PAST_DUE
+
+    let s = Studio { today: 5, days: 1u64 << 6, chosen: [AUTO, DONE] }
+    assert day_status(s, 1) == PAST_DUE
+    assert day_status(s, 2) == DONE
+    assert day_status(s, 5) == CURRENT
+    assert day_status(s, 6) == IN_PROGRESS
+    assert day_status(s, 31) == UPCOMING
+}
+
+test "a day exports only when something in it can be heard" {
+    let s = sample_day()
+    assert can_export(s)
+    s.clips[0].mute = true
+    assert can_export(s)
+    s.clips[1].mute = true
+    assert !can_export(s)
+    assert !can_export(Studio {})
+}

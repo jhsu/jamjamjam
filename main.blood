@@ -1,0 +1,646 @@
+namespace jam
+
+priv extern service Audio {
+    fn open(day: u64) -> u64 = "jam_open"
+    fn days() -> u64 = "jam_days"
+    fn status(day: u64) -> u64 = "jam_status"
+    fn set_status(status: u64) -> u64 = "jam_set_status"
+    fn today() -> u64 = "jam_today"
+    fn count(bin: u64) -> u64 = "jam_count"
+    fn info(i: u64, field: u64) -> f64 = "jam_info"
+    fn peak(sample: u64, index: u64) -> f64 = "jam_peak"
+    fn edit(op: u64, i: u64, at: f64, lane: u64) -> u64 = "jam_edit"
+    fn start(at: f64, record: u64) -> u64 = "jam_start"
+    fn stop() -> u64 = "jam_stop"
+    fn time() -> f64 = "jam_time"
+    fn alive() -> u64 = "jam_alive"
+    fn set_loop(from: f64, to: f64, on: u64) -> u64 = "jam_loop"
+    fn loop_info(field: u64) -> f64 = "jam_loop_info"
+    fn inputs() -> u64 = "jam_inputs"
+    fn input() -> u64 = "jam_input"
+    fn input_name(i: u64, mut out: [u8]) -> u64 = "jam_input_name"
+    fn pick_input(i: u64) = "jam_pick_input"
+    fn level() -> f64 = "jam_level"
+    fn hearing() -> u64 = "jam_hearing"
+    fn permission() -> u64 = "jam_permission"
+    fn load_font() -> u64 = "jam_load_font"
+    fn reveal() = "jam_reveal"
+    fn export() = "jam_export"
+    fn exporting() -> u64 = "jam_exporting"
+}
+
+@derive(Copy) priv struct Clip {
+    sample: u64
+    start: f64
+    length: f64
+    lane: u64
+    mute: bool
+}
+priv struct Sample {
+    length: f64
+    peaks: Vec<f32>
+}
+/// A clip being moved, or a sample on its way in from the bin.
+@derive(Copy) priv struct Drag {
+    from_bin: bool
+    i: u64
+    length: f64
+    /// Seconds between the start of the clip and the pointer.
+    grab: f64 = 0.0
+    at: f64 = 0.0
+    lane: u64 = 0
+    x: f32
+    y: f32
+    moved: bool = false
+    over: bool = false
+}
+/// Which part of the loop region the pointer has hold of.
+@derive(Copy, Eq) priv enum Grip { New, Start, End, Whole }
+@derive(Copy) priv struct LoopDrag {
+    grip: Grip
+    /// Where a new region began, or how far into the region it was picked up.
+    grab: f64
+    x: f32
+    moved: bool = false
+    /// The region to go back to if the drag is cancelled.
+    was_a: f64
+    was_b: f64
+}
+/// Where the pointer is, as the timeline sees it.
+@derive(Copy, Eq) priv struct Spot {
+    t: f64
+    lane: u64
+    x: f32
+    y: f32
+    over: bool
+    free: bool
+    /// Which way to scroll when the pointer is held against an edge.
+    pan: f64
+    roll: f32
+    most: u64
+}
+priv struct Studio {
+    day: u64 = 1
+    /// A bit for each day that has recordings.
+    days: u64 = 0
+    /// Today as a day of January 2027: 0 before the month, 32 after it.
+    today: u64 = 0
+    /// The status chosen for each day, from day 1. AUTO follows the date.
+    chosen: Vec<u64> = []
+    /// Whether the status menu is open.
+    choosing: bool = false
+    head: f64 = 0.0
+    origin: f64 = 0.0
+    end: f64 = 0.0
+    playing: bool = false
+    recording: bool = false
+    pending: bool = false
+    epoch: u64 = 0
+    error: u64 = 0
+    lanes: u64 = 0
+    clips: Vec<Clip> = []
+    samples: Vec<Sample> = []
+    can_undo: bool = false
+    /// Recording inputs by name. The first follows the system default.
+    inputs: Vec<str> = []
+    input: u64 = 0
+    menu: bool = false
+    level: f32 = 0.0
+    /// 0 not exporting, 1 choosing a file, 2 writing it.
+    exporting: u64 = 0
+    exported: bool = false
+    sel: Option<u64> = .None
+    hover: Option<u64> = .None
+    drag: Option<Drag> = .None
+    scrub: bool = false
+    resume: bool = false
+    snap: bool = true
+    loop_on: bool = false
+    loop_a: f64 = 0.0
+    loop_b: f64 = 0.0
+    loop_drag: Option<LoopDrag> = .None
+    /// The visible window: `span` seconds from `left`, lanes from `top`.
+    span: f64 = 30.0
+    left: f64 = 0.0
+    top: u64 = 0
+    wheel: f32 = 0.0
+}
+@derive(Copy, Eq) priv enum Msg {
+    Day(u64)
+    Play
+    Record
+    Stop
+    Tick(u64)
+    Add(u64)
+    Mute(u64)
+    MuteSel
+    Statuses
+    Status(u64)
+    Menu
+    Input(u64)
+    Folder
+    Export
+    Exporting
+    Scrub(f64)
+    ScrubEnd
+    Hover(Option<u64>)
+    Grab { clip: u64, at: Spot }
+    Pull { sample: u64, x: f32, y: f32 }
+    Drag(Spot)
+    Drop
+    Cancel
+    Delete
+    Duplicate
+    Undo
+    Nudge(f64)
+    Snap
+    LoopGrab { grip: Grip, at: Spot }
+    LoopMove(Spot)
+    LoopDrop
+    Loop
+    LoopSel
+    Fit
+    Zoom { by: f64, at: f64 }
+    Pan(f64)
+    Roll { dy: f32, most: u64 }
+}
+
+priv const MIN_SPAN: f64 = 4.0
+priv const MAX_SPAN: f64 = 1200.0
+priv const MIN_LOOP: f64 = 0.1
+
+priv const AUTO: u64 = 0
+priv const UPCOMING: u64 = 1
+priv const CURRENT: u64 = 2
+priv const IN_PROGRESS: u64 = 3
+priv const DONE: u64 = 4
+priv const PAST_DUE: u64 = 5
+
+/// What a day's status is until someone chooses one.
+priv fn dated_status(day: u64, today: u64, used: bool) -> u64 {
+    if day < today { PAST_DUE }
+    else if day == today { CURRENT }
+    else if used { IN_PROGRESS }
+    else { UPCOMING }
+}
+priv fn has_takes(s: Studio, day: u64) -> bool { (s.days & (1u64 << day)) != 0 }
+priv fn chosen_status(s: Studio, day: u64) -> u64 { if day <= s.chosen.len() { s.chosen[day - 1] } else { AUTO } }
+priv fn day_status(s: Studio, day: u64) -> u64 {
+    let c = chosen_status(s, day)
+    if c == AUTO { dated_status(day, s.today, has_takes(s, day)) } else { c }
+}
+
+/// Seconds between ruler labels, chosen to fit about ten across.
+priv fn tick_step(span: f64) -> f64 {
+    for step in [0.5f64, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0] {
+        if span / step <= 10.0 { return step }
+    }
+    300.0
+}
+priv fn gap(a: f64, b: f64) -> f64 { if a > b { a - b } else { b - a } }
+
+/// Pull a clip's start or end onto a nearby grid line, clip edge or the playhead.
+priv fn snapped(s: Studio, at: f64, length: f64, skip: Option<u64>) -> f64 {
+    let reach = s.span * 0.008
+    let step = tick_step(s.span) / 5.0
+    let line = (at / step + 0.5).to_u64().to_f64() * step
+    let best = if gap(at, line) < reach { line } else { at }
+    let near = if gap(at, line) < reach { gap(at, line) } else { reach }
+    let marks: Vec<f64> = [0.0, s.head]
+    for i in 0..s.clips.len() {
+        if skip is .Some(k) && k == i { continue }
+        marks.push(s.clips[i].start)
+        marks.push(s.clips[i].start + s.clips[i].length)
+    }
+    for m in marks {
+        if gap(at, m) < near { near = gap(at, m); best = m }
+        if m >= length && gap(at + length, m) < near { near = gap(at + length, m); best = m - length }
+    }
+    best
+}
+
+priv fn carry(mut s: Studio, p: Spot) {
+    let .Some(d) = s.drag else { return }
+    let far = gap(p.x.to_f64(), d.x.to_f64()) + gap(p.y.to_f64(), d.y.to_f64()) > 4.0
+    // A click that barely moves should only select.
+    if !d.moved && !far { return }
+    let raw = std.num.max(p.t - d.grab, 0.0f64)
+    let skip: Option<u64> = if d.from_bin { .None } else { .Some(d.i) }
+    let at = if s.snap && !p.free { snapped(s, raw, d.length, skip) } else { raw }
+    s.drag = .Some(Drag { at, lane: std.num.min(p.lane, s.lanes), x: p.x, y: p.y, moved: true, over: p.over, ..d })
+    if p.over && p.pan != 0.0 { s.left = std.num.max(s.left + p.pan * s.span * 0.015, 0.0f64) }
+    s.top = std.num.min(s.top, p.most)
+    if p.roll < 0.0 && s.top > 0 { s.top -= 1 }
+    if p.roll > 0.0 && s.top < p.most { s.top += 1 }
+}
+
+priv fn loop_grab(mut s: Studio, grip: Grip, p: Spot) {
+    let t = if s.snap && !p.free { snapped(s, p.t, 0.0, .None) } else { p.t }
+    let grab = if grip is .New { t } else { p.t - s.loop_a }
+    s.loop_drag = .Some(LoopDrag { grip, grab, x: p.x, was_a: s.loop_a, was_b: s.loop_b })
+}
+priv fn loop_move(mut s: Studio, p: Spot) {
+    let .Some(d) = s.loop_drag else { return }
+    if !d.moved && gap(p.x.to_f64(), d.x.to_f64()) <= 3.0 { return }
+    s.loop_drag = .Some(LoopDrag { moved: true, ..d })
+    let snap = s.snap && !p.free
+    let t = if snap { snapped(s, p.t, 0.0, .None) } else { p.t }
+    match d.grip {
+        .New => {
+            s.loop_a = std.num.min(d.grab, t)
+            s.loop_b = std.num.max(std.num.max(d.grab, t), s.loop_a + MIN_LOOP)
+        }
+        .Start => { s.loop_a = std.num.max(std.num.min(t, s.loop_b - MIN_LOOP), 0.0f64) }
+        .End => { s.loop_b = std.num.max(t, s.loop_a + MIN_LOOP) }
+        .Whole => {
+            let length = s.loop_b - s.loop_a
+            let raw = std.num.max(p.t - d.grab, 0.0f64)
+            s.loop_a = if snap { snapped(s, raw, length, .None) } else { raw }
+            s.loop_b = s.loop_a + length
+        }
+    }
+    if p.pan != 0.0 { s.left = std.num.max(s.left + p.pan * s.span * 0.015, 0.0f64) }
+}
+priv fn loop_cancel(mut s: Studio) {
+    if s.loop_drag is .Some(d) { s.loop_a = d.was_a; s.loop_b = d.was_b }
+    s.loop_drag = .None
+}
+/// Put the region around the selected clip, or failing that the whole day.
+priv fn loop_around(mut s: Studio) {
+    if s.sel is .Some(i) && i < s.clips.len() {
+        s.loop_a = s.clips[i].start
+        s.loop_b = s.loop_a + std.num.max(s.clips[i].length, MIN_LOOP)
+    } else {
+        s.loop_a = 0.0
+        s.loop_b = if s.end > MIN_LOOP { s.end } else { tick_step(s.span) * 2.0 }
+    }
+}
+/// Where playback begins when asked to start at the playhead.
+priv fn start_point(s: Studio) -> f64 {
+    if s.loop_on { if s.head >= s.loop_b { s.loop_a } else { s.head } }
+    else if s.head >= s.end { 0.0 }
+    else { s.head }
+}
+priv fn can_resume(s: Studio) -> bool { s.error == 0 && s.end > 0.0 && (s.loop_on || s.head < s.end) }
+
+/// Muted clips are left out, so there must be one that is not.
+priv fn can_export(s: Studio) -> bool {
+    for c in s.clips { if !c.mute { return true } }
+    false
+}
+
+priv fn zoom(mut s: Studio, by: f64, at: f64) {
+    let span = std.num.clamp(s.span * by, MIN_SPAN, MAX_SPAN)
+    s.left = std.num.max(at - (at - s.left) * span / s.span, 0.0f64)
+    s.span = span
+}
+priv fn fit(mut s: Studio) {
+    s.left = 0.0
+    s.span = std.num.clamp(s.end * 1.1, 10.0f64, MAX_SPAN)
+}
+/// Turn the page when the playhead leaves the visible window.
+priv fn follow(mut s: Studio) {
+    if s.drag is .Some(_) { return }
+    if s.head < s.left || s.head > s.left + s.span * 0.96 { s.left = std.num.max(s.head - s.span * 0.08, 0.0f64) }
+}
+
+priv fn list_days(mut s: Studio) needs { Audio } {
+    s.days = Audio.days()
+    s.today = Audio.today()
+    s.chosen.clear()
+    for d in 1..32u64 { s.chosen.push(Audio.status(d)) }
+}
+
+priv fn refresh(mut s: Studio) needs { Audio } {
+    list_days(mut s)
+    s.clips.clear()
+    s.end = 0.0
+    s.lanes = 0
+    for i in s.samples.len()..Audio.count(1) {
+        let peaks: Vec<f32> = []
+        for j in 0..512u64 { peaks.push(Audio.peak(i, j).to_f32()) }
+        s.samples.push(Sample { length: Audio.info(i, 4), peaks: move peaks })
+    }
+    for i in 0..Audio.count(0) {
+        let c = Clip {
+            sample: Audio.info(i, 1).to_u64(), start: Audio.info(i, 0), length: Audio.info(i, 3)
+            lane: Audio.info(i, 5).to_u64(), mute: Audio.info(i, 2) > 0.0
+        }
+        s.end = std.num.max(s.end, c.start + c.length)
+        s.lanes = std.num.max(s.lanes, c.lane + 1)
+        s.clips.push(c)
+    }
+    s.can_undo = Audio.count(2) > 0
+    s.hover = .None
+    if s.sel is .Some(i) && i >= s.clips.len() { s.sel = .None }
+}
+
+priv fn list_inputs(mut s: Studio) needs { Audio } {
+    s.inputs.clear()
+    for i in 0..Audio.inputs() {
+        let bytes: Vec<u8> = []
+        for _ in 0..256u64 { bytes.push(0) }
+        let n = Audio.input_name(i, mut bytes.items.slice_mut(0, 256))
+        s.inputs.push(std.text.from_utf8_lossy(bytes.view_of()[0..n]))
+    }
+    s.input = Audio.input()
+}
+
+priv fn select_day(mut s: Studio, day: u64) needs { Audio } {
+    s = Studio { day, snap: s.snap }
+    list_inputs(mut s)
+    s.error = Audio.open(day)
+    if s.error == 0 { refresh(mut s) } else { list_days(mut s) }
+    s.loop_a = Audio.loop_info(0)
+    s.loop_b = Audio.loop_info(1)
+    s.loop_on = Audio.loop_info(2) > 0.0
+    if s.end > s.span { fit(mut s) }
+}
+
+priv fn stop(mut s: Studio) needs { Audio } {
+    if s.playing {
+        s.head = if s.recording { s.origin } else { Audio.time() }
+        s.error = Audio.stop()
+        if s.recording { refresh(mut s) }
+    }
+    s.playing = false
+    s.recording = false
+    s.pending = false
+    s.level = 0.0
+    s.epoch += 1
+}
+
+priv fn start(mut s: Studio, record: bool, mut cmds: ui.Cmds<Msg>) needs { Audio } {
+    if !record && s.end == 0.0 { return }
+    if !record { s.head = start_point(s) }
+    s.origin = s.head
+    s.error = Audio.start(s.head, if record { 1 } else { 0 })
+    s.pending = s.error == 2
+    s.playing = s.error == 0
+    s.recording = s.playing && record
+    s.epoch += 1
+    if s.error == 8 { list_inputs(mut s) }
+    if record { s.menu = false; s.choosing = false; loop_cancel(mut s); s.drag = .None; s.scrub = false; s.sel = .None }
+    if s.playing || s.pending { cmds.after(std.time.millis(33), .Tick(s.epoch)) }
+}
+
+/// Change the arrangement, picking playback back up where it was.
+priv fn edit(mut s: Studio, op: u64, i: u64, at: f64, lane: u64, mut cmds: ui.Cmds<Msg>) needs { Audio } {
+    if s.recording || s.pending { return }
+    let resume = s.playing
+    let origin = s.origin
+    stop(mut s)
+    s.error = Audio.edit(op, i, at, lane)
+    refresh(mut s)
+    if resume && can_resume(s) {
+        start(mut s, false, mut cmds)
+        s.origin = origin
+    }
+}
+
+/// Save the loop region, and bring playback into line with it.
+priv fn set_loop(mut s: Studio, on: bool, mut cmds: ui.Cmds<Msg>) needs { Audio } {
+    let resume = s.playing
+    let origin = s.origin
+    let used = s.loop_on || on
+    if resume && used { stop(mut s) }
+    s.loop_on = on
+    s.error = Audio.set_loop(s.loop_a, s.loop_b, if on { 1 } else { 0 })
+    if resume && used && can_resume(s) {
+        start(mut s, false, mut cmds)
+        s.origin = origin
+    }
+}
+
+priv fn on(mut s: Studio, msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Audio } {
+    // The app may be left open past midnight.
+    s.today = Audio.today()
+    if s.error == 1 && !s.playing {
+        if msg is .Day(day) { select_day(mut s, day) }
+        return
+    }
+    // Typing a file name must not work the app behind the save panel.
+    if s.exporting > 0 && !(msg is .Exporting) { return }
+    if s.exported && !(msg is .Hover(_)) { s.exported = false }
+    match msg {
+        .Day(day) => {
+            if day == s.day { return }
+            stop(mut s)
+            if s.error != 1 {
+                let epoch = s.epoch
+                select_day(mut s, day)
+                s.epoch = epoch
+            }
+        }
+        .Stop => { stop(mut s); s.head = 0.0; s.left = 0.0 }
+        .Play => {
+            if s.playing || s.pending { stop(mut s) }
+            else { start(mut s, false, mut cmds) }
+        }
+        .Record => {
+            if s.recording || s.pending { stop(mut s) }
+            else { stop(mut s); start(mut s, true, mut cmds) }
+        }
+        .Scrub(t) => {
+            if s.recording || s.pending { return }
+            if !s.scrub { s.resume = s.playing; stop(mut s) }
+            s.scrub = true
+            s.sel = .None
+            s.head = std.num.max(t, 0.0f64)
+        }
+        .ScrubEnd => {
+            s.scrub = false
+            if s.resume && can_resume(s) { start(mut s, false, mut cmds) }
+            s.resume = false
+        }
+        .Tick(epoch) => {
+            if epoch != s.epoch { return }
+            if s.pending {
+                if Audio.permission() != 0 { start(mut s, true, mut cmds); return }
+            } else if s.playing {
+                s.head = Audio.time()
+                s.level = Audio.level().to_f32()
+                if s.recording && Audio.hearing() == 0 {
+                    // The input was unplugged. Keep what it caught.
+                    stop(mut s)
+                    list_inputs(mut s)
+                    if s.error == 0 { s.error = 7 }
+                    return
+                }
+                if !s.recording && Audio.alive() == 0 {
+                    // Headphones came or went. Carry on through the new output.
+                    let origin = s.origin
+                    stop(mut s)
+                    start(mut s, false, mut cmds)
+                    s.origin = origin
+                    return
+                }
+                follow(mut s)
+                if !s.recording && !s.loop_on && s.head >= s.end {
+                    stop(mut s)
+                    s.head = s.origin
+                    follow(mut s)
+                    return
+                }
+            } else { return }
+            cmds.after(std.time.millis(33), .Tick(epoch))
+        }
+        .Add(i) => {
+            if i >= s.samples.len() { return }
+            let at = s.head
+            let lane = s.lanes
+            edit(mut s, 0, i, at, lane, mut cmds)
+            s.sel = .Some(s.clips.len() - 1)
+        }
+        .Mute(lane) => {
+            // Muting reaches the running players, so playback does not restart.
+            if s.recording { return }
+            s.error = Audio.edit(2, 0, 0.0, lane)
+            refresh(mut s)
+        }
+        .MuteSel => {
+            if s.recording { return }
+            if s.sel is .Some(i) {
+                s.error = Audio.edit(2, 0, 0.0, s.clips[i].lane)
+                refresh(mut s)
+            }
+        }
+        .Hover(clip) => { s.hover = clip }
+        .Grab { clip, at } => {
+            if s.recording || s.pending || clip >= s.clips.len() { return }
+            let c = s.clips[clip]
+            s.sel = .Some(clip)
+            s.drag = .Some(Drag { from_bin: false, i: clip, length: c.length, grab: at.t - c.start, at: c.start, lane: c.lane, x: at.x, y: at.y })
+        }
+        .Pull { sample, x, y } => {
+            if s.recording || s.pending || sample >= s.samples.len() { return }
+            s.sel = .None
+            s.drag = .Some(Drag { from_bin: true, i: sample, length: s.samples[sample].length, x, y })
+        }
+        .Drag(p) => carry(mut s, p)
+        .Cancel => { s.menu = false; loop_cancel(mut s); s.drag = .None; s.sel = .None; if s.scrub { s.scrub = false; s.resume = false } }
+        .Drop => {
+            let .Some(d) = s.drag else { return }
+            s.drag = .None
+            if !d.moved || !d.over { return }
+            if d.from_bin {
+                edit(mut s, 0, d.i, d.at, d.lane, mut cmds)
+                s.sel = .Some(s.clips.len() - 1)
+            } else if d.i < s.clips.len() && (s.clips[d.i].start != d.at || s.clips[d.i].lane != d.lane) {
+                edit(mut s, 3, d.i, d.at, d.lane, mut cmds)
+            }
+        }
+        .Delete => {
+            if s.recording || s.pending { return }
+            let .Some(i) = s.sel else { return }
+            s.drag = .None
+            s.sel = .None
+            edit(mut s, 1, i, 0.0, 0, mut cmds)
+        }
+        .Duplicate => {
+            if s.recording || s.pending { return }
+            let .Some(i) = s.sel else { return }
+            let c = s.clips[i]
+            edit(mut s, 0, c.sample, c.start + c.length, c.lane, mut cmds)
+            s.sel = .Some(s.clips.len() - 1)
+        }
+        .Undo => {
+            if !s.can_undo { return }
+            s.drag = .None
+            s.sel = .None
+            edit(mut s, 4, 0, 0.0, 0, mut cmds)
+        }
+        .Nudge(way) => {
+            let .Some(i) = s.sel else { return }
+            let c = s.clips[i]
+            edit(mut s, 3, i, std.num.max(c.start + way * tick_step(s.span) / 5.0, 0.0f64), c.lane, mut cmds)
+        }
+        .LoopGrab { grip, at } => {
+            if s.recording || s.pending { return }
+            loop_grab(mut s, grip, at)
+        }
+        .LoopMove(p) => loop_move(mut s, p)
+        .LoopDrop => {
+            let .Some(d) = s.loop_drag else { return }
+            s.loop_drag = .None
+            // Clicking the region switches it; drawing a new one turns it on.
+            if d.moved { let on = s.loop_on || d.grip is .New; set_loop(mut s, on, mut cmds) }
+            else if !(d.grip is .New) { let on = !s.loop_on; set_loop(mut s, on, mut cmds) }
+        }
+        .Loop => {
+            if s.recording || s.pending { return }
+            loop_cancel(mut s)
+            if s.loop_b <= s.loop_a { loop_around(mut s) }
+            let on = !s.loop_on
+            set_loop(mut s, on, mut cmds)
+        }
+        .LoopSel => {
+            if s.recording || s.pending { return }
+            loop_cancel(mut s)
+            loop_around(mut s)
+            set_loop(mut s, true, mut cmds)
+        }
+        .Snap => { s.snap = !s.snap }
+        .Fit => fit(mut s)
+        .Zoom { by, at } => zoom(mut s, by, at)
+        .Pan(by) => { s.left = std.num.clamp(s.left + by, 0.0f64, std.num.max(s.end, s.head)) }
+        .Roll { dy, most } => {
+            s.top = std.num.min(s.top, most)
+            s.wheel += dy
+            if s.wheel >= 40.0 { s.wheel = 0.0; if s.top < most { s.top += 1 } }
+            else if s.wheel <= -40.0 { s.wheel = 0.0; if s.top > 0 { s.top -= 1 } }
+        }
+        .Statuses => { s.choosing = !s.choosing }
+        .Status(status) => {
+            s.choosing = false
+            s.error = Audio.set_status(status)
+            list_days(mut s)
+        }
+        .Menu => {
+            if s.recording || s.pending { return }
+            if !s.menu { list_inputs(mut s) }
+            s.menu = !s.menu
+        }
+        .Input(i) => {
+            Audio.pick_input(i)
+            list_inputs(mut s)
+            s.menu = false
+            s.error = 0
+        }
+        .Folder => Audio.reveal()
+        .Export => {
+            if s.recording || s.pending || !can_export(s) { return }
+            stop(mut s)
+            loop_cancel(mut s)
+            s.drag = .None
+            s.scrub = false
+            Audio.export()
+            s.exporting = 1
+            cmds.after(std.time.millis(100), .Exporting)
+        }
+        .Exporting => {
+            let now = Audio.exporting()
+            s.exporting = if now == 1 || now == 2 { now } else { 0 }
+            s.exported = now == 3
+            if now == 4 { s.error = 9 }
+            if s.exporting > 0 { cmds.after(std.time.millis(100), .Exporting) }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, Audio } {
+        let state = Studio {}
+        select_day(mut state, 1)
+        let app = ui.app.Runner.open<ui.app.Main, Msg>()
+        defer app.close()
+        // Without the font, text falls back to the system face.
+        if Audio.load_font() == 1 { app.font(FACE, "Departure Mono") }
+        while app.next(mut state,
+            { _, mut shell => shell.window(ui.app.MAIN, "jamjamjam", 1240.0, 780.0) },
+            { _, s, mut v => draw(s, mut v) },
+            { mut s, move msg, mut cmds => on(mut s, msg, mut cmds) }) {}
+        let _ = Audio.stop()
+        0
+    }
+}

@@ -1,0 +1,905 @@
+namespace jam
+
+// The look follows TOTEMui (https://totem.iltim.as): instrument panels in one
+// pixel font, square corners, inverted labels and dithered fills.
+priv const BG: u32 = 0x07070a
+priv const PANEL: u32 = 0x101015
+priv const TILE: u32 = 0x1c1c23
+priv const LINE: u32 = 0x3c3c44
+priv const FAINT: u32 = 0x62626b
+priv const DIM: u32 = 0x8a8a92
+priv const PAPER: u32 = 0xecebe6
+priv const BLUE: u32 = 0x7aa8ff
+priv const GREEN: u32 = 0x3ee0a8
+priv const RED: u32 = 0xff5c5c
+priv const PINK: u32 = 0xf08ccc
+priv const COLORS: [u32; 6] = [0x3ee0a8, 0x7aa8ff, 0xf08ccc, 0xffc46b, 0xa58bff, 0xecebe6]
+
+/// Departure Mono, registered in `main`. Its pixels are square at 11 pt and
+/// multiples of it, where every character is 7 pt wide.
+priv const FACE: u8 = ui.FACE_USER
+
+// By status number: AUTO, UPCOMING, CURRENT, IN_PROGRESS, DONE, PAST_DUE.
+priv const STATUS: [str; 6] = ["AUTOMATIC", "UPCOMING", "CURRENT", "IN PROGRESS", "DONE", "PAST DUE"]
+priv const STATUS_INK: [u32; 6] = [0x8a8a92, 0x8a8a92, 0x7aa8ff, 0xf08ccc, 0x3ee0a8, 0xff5c5c]
+priv const STATUS_ART: [str; 6] = [
+    ".###./#.#.#/#.###/#...#/.###.", "#####/#...#/#...#/#...#/#####", "..#../.#.#./#.#.#/.#.#./..#.."
+    "#####/###.#/###.#/###.#/#####", "....#/...##/#.##./###../.#...", "#...#/.#.#./..#../.#.#./#...#"
+]
+
+// Icons as rows of pixels.
+priv const PLAY_ART: str = "#....../###..../#####../#######/#####../###..../#......"
+priv const PAUSE_ART: str = "##.##/##.##/##.##/##.##/##.##/##.##/##.##"
+priv const STOP_ART: str = "#######/#######/#######/#######/#######/#######/#######"
+priv const REC_ART: str = "..###../.#####./#######/#######/#######/.#####./..###.."
+priv const REWIND_ART: str = "#.....#/#...###/#.#####/#.#####/#.#####/#...###/#.....#"
+priv const DOWN_ART: str = "#####/.###./..#.."
+priv const SOUND_ART: str = "..#..#./.##...#/###.#.#/###.#.#/###.#.#/.##...#/..#..#."
+priv const MUTED_ART: str = "..#..../.##..../###.#.#/###..#./###.#.#/.##..../..#...."
+priv const EXPORT_ART: str = "...#.../..###../.#####./...#.../#..#..#/#.....#/#######"
+priv const LOGO_ART: str = "....#..../....#..#./.#..#..#./.#.##.##./#########/.#.##.##./.#..#..#./....#..#./....#...."
+
+// The timeline has a fixed frame so a sample dragged from the bin can be
+// placed from window coordinates alone.
+priv const SIDE: f32 = 260.0
+priv const LABEL: f32 = 116.0
+priv const GUTTER: f32 = 20.0
+priv const HEAD: f32 = 56.0
+/// The control deck, with the space below it.
+priv const DECK: f32 = 130.0
+// The top of the ruler is a strip for the loop region.
+priv const STRIP: f32 = 20.0
+priv const RULER: f32 = 50.0
+priv const LANE: f32 = 80.0
+priv const FOOT: f32 = 40.0
+
+priv const WEEK: [str; 7] = ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"]
+priv const NAMES: [str; 7] = ["MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY", "SUNDAY"]
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+priv fn clock(sec: f64) -> str {
+    let n = (sec * 100.0).to_u64()
+    "${two(n / 6000)}:${two(n / 100 % 60)}.${two(n % 100)}"
+}
+priv fn weekday(day: u64) -> u64 { (day + 3) % 7 }
+priv fn rgb(c: u32) -> ui.Color { ui.Color.from_rgb(c, 1.0) }
+
+// --- Parts ---
+
+priv fn surface(mut v: ui.View<Msg>, c: u32) -> ui.StyleId { v.style(ui.Style { bg: .Some(rgb(c)) }) }
+priv fn framed(mut v: ui.View<Msg>, bg: u32, border: u32) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(rgb(bg)), border: .Some(rgb(border)), border_w: 1.0 })
+}
+/// A surface that lights up under the pointer.
+priv fn live(mut v: ui.View<Msg>, bg: u32, hover: u32, border: u32) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(rgb(bg)), hover_bg: .Some(rgb(hover)), border: .Some(rgb(border)), border_w: 1.0 })
+}
+priv fn sized(mut v: ui.View<Msg>, id: str, label: str, size: f32, color: u32) {
+    let st = v.style(ui.Style { font: ui.Font.sized(size, FACE), color: .Some(rgb(color)) })
+    v.text(id, label, st)
+}
+priv fn text(mut v: ui.View<Msg>, id: str, label: str, color: u32) { sized(mut v, id, label, 11.0, color) }
+priv fn big(mut v: ui.View<Msg>, id: str, label: str, color: u32) { sized(mut v, id, label, 22.0, color) }
+
+/// A label on a solid block, also used for the keys that work a control.
+priv fn tag(mut v: ui.View<Msg>, id: str, label: str, bg: u32) {
+    v.row(id, ui.Box { w: .Hug, h: .Fixed(15.0), align: .Center, pad: ui.Insets.xy(4.0, 0.0), style: surface(mut v, bg) }) { mut v =>
+        text(mut v, "t", label, BG)
+    }
+}
+
+/// Draw rows of `#` separated by `/`, each pixel `dot` points wide.
+priv fn art(mut v: ui.View<Msg>, id: str, rows: str, dot: f32, color: u32) {
+    let n = rows.len()
+    let wide = 0u64
+    let high = 1u64
+    for i in 0..n { if rows.byte(i) == 47 { high += 1 } else if high == 1 { wide += 1 } }
+    v.canvas(id, ui.Size { w: wide.to_f32() * dot, h: high.to_f32() * dot }) { mut c, _ =>
+        let x = 0u64
+        let y = 0u64
+        let from: Option<u64> = .None
+        for i in 0..n + 1 {
+            let b = if i < n { rows.byte(i) } else { 47 }
+            if b == 35 { if from is .None { from = .Some(x) } }
+            else if from is .Some(f) {
+                // A little overlap hides the seams between rows that fall between screen pixels.
+                block(mut c, f.to_f32() * dot, y.to_f32() * dot, (x - f).to_f32() * dot, dot + 0.25, rgb(color))
+                from = .None
+            }
+            if b == 47 { x = 0; y += 1 } else { x += 1 }
+        }
+    }
+}
+/// A filled rectangle, as one stroke.
+priv fn block(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, ink: ui.Color) {
+    c.line(ui.canvas.Pt { x, y: y + h / 2.0 }, ui.canvas.Pt { x: x + w, y: y + h / 2.0 }, ui.canvas.StrokeStyle { width: h, ink })
+}
+/// A checkerboard of `cell` point squares, one stroke a row.
+priv fn dither(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, cell: f32, ink: ui.Color) {
+    let st = ui.canvas.StrokeStyle { width: cell, ink, dash_period: cell * 2.0, dash_duty: 0.5, caps: ui.CAP_DASH }
+    for r in 0..(h / cell).to_u64() {
+        let x0 = if r % 2 == 0 { x } else { x + cell }
+        let mid = y + (r.to_f32() + 0.5) * cell
+        if x0 < x + w { c.line(ui.canvas.Pt { x: x0, y: mid }, ui.canvas.Pt { x: x + w, y: mid }, st) }
+    }
+}
+/// The four corner marks of a pad.
+priv fn corners(mut c: ui.canvas.Ctx, w: f32, h: f32, ink: ui.Color) {
+    for y in [2.0f32, h - 3.0] {
+        block(mut c, 2.0, y, 6.0, 1.0, ink)
+        block(mut c, w - 8.0, y, 6.0, 1.0, ink)
+    }
+    for x in [2.0f32, w - 3.0] {
+        block(mut c, x, 2.0, 1.0, 6.0, ink)
+        block(mut c, x, h - 8.0, 1.0, 6.0, ink)
+    }
+}
+
+/// A framed box under a solid title bar.
+@inline
+priv fn panel(mut v: ui.View<Msg>, id: str, title: str, w: f32, h: ui.Sizing, pad: f32, body: |mut ui.View<Msg>| -> ()) {
+    let frame = v.open_col(id, ui.Box { w: .Fixed(w), h, pad: ui.Insets.all(1.0), style: framed(mut v, BG, LINE) })
+    v.row("title", ui.Box { h: .Fixed(15.0), align: .Center, pad: ui.Insets.xy(4.0, 0.0), style: surface(mut v, PAPER) }) { mut v =>
+        text(mut v, "t", title, BG)
+    }
+    let inner = v.open_col("body", ui.Box { h: if h is .Fill { .Fill } else { .Hug }, gap: 8.0, pad: ui.Insets.all(pad) })
+    body(mut v)
+    v.end(move inner)
+    v.end(move frame)
+}
+/// A large button with marked corners. `lit` fills it while it is active.
+priv fn pad(mut v: ui.View<Msg>, id: str, w: f32, msg: Msg, icon: str, label: str, key: str, ink: u32, lit: bool) {
+    let h = 38.0f32
+    let st = if lit { live(mut v, ink, ink, ink) } else { live(mut v, PANEL, TILE, LINE) }
+    v.stack(id, ui.Box { w: .Fixed(w), h: .Fixed(h), style: st }) { mut v =>
+        v.on_click(msg)
+        v.canvas("marks", ui.Size { w, h }) { mut c, _ => corners(mut c, w, h, rgb(if lit { BG } else { PINK })) }
+        v.row("face", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 6.0 }) { mut v =>
+            if icon != "" { art(mut v, "icon", icon, 2.0, if lit { BG } else { ink }) }
+            if label != "" { text(mut v, "label", label, if lit { BG } else { PAPER }) }
+            if key != "" { tag(mut v, "key", key, if lit { PAPER } else { ink }) }
+        }
+    }
+}
+/// A small button between square brackets. It goes quiet when it has nothing to act on.
+priv fn bracket(mut v: ui.View<Msg>, id: str, w: f32, label: str, msg: Msg, on: bool) {
+    let st = if on { v.style(ui.Style { hover_bg: .Some(rgb(LINE)) }) } else { ui.StyleId.none() }
+    v.stack(id, ui.Box { w: .Fixed(w), h: .Fixed(22.0), style: st }) { mut v =>
+        if on { v.on_click(msg) }
+        brackets(mut v, w, 22.0, if on { PINK } else { LINE })
+        v.row("face", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => text(mut v, "t", label, if on { PAPER } else { FAINT }) }
+    }
+}
+priv fn brackets(mut v: ui.View<Msg>, w: f32, h: f32, color: u32) {
+    v.canvas("marks", ui.Size { w, h }) { mut c, _ =>
+        for x in [1.0f32, w - 2.0] { block(mut c, x, 3.0, 1.0, h - 6.0, rgb(color)) }
+        for y in [3.0f32, h - 4.0] {
+            block(mut c, 1.0, y, 5.0, 1.0, rgb(color))
+            block(mut c, w - 6.0, y, 5.0, 1.0, rgb(color))
+        }
+    }
+}
+/// A circuit switch: closed and green when on.
+priv fn switch(mut v: ui.View<Msg>, id: str, label: str, msg: Msg, on: bool, tight: bool) {
+    let ink = rgb(if on { GREEN } else { DIM })
+    let st = v.style(ui.Style { bg: .Some(rgb(BG)), hover_bg: .Some(rgb(TILE)) })
+    v.row(id, ui.Box { h: .Fixed(22.0), align: .Center, gap: if tight { 4.0 } else { 7.0 }, style: st }) { mut v =>
+        v.on_click(msg)
+        text(mut v, "name", label, PAPER)
+        let w = if tight { 32.0f32 } else { 44.0f32 }
+        v.canvas("lever", ui.Size { w, h: 14.0 }) { mut c, _ =>
+            block(mut c, 0.0, 9.0, 5.0, 1.0, ink)
+            block(mut c, w - 5.0, 9.0, 5.0, 1.0, ink)
+            for x in [5.0f32, w - 11.0] {
+                block(mut c, x, 6.5, 6.0, 1.5, ink)
+                block(mut c, x, 11.0, 6.0, 1.5, ink)
+                block(mut c, x, 6.5, 1.5, 6.0, ink)
+                block(mut c, x + 4.5, 6.5, 1.5, 6.0, ink)
+            }
+            let tip = if on { 9.5f32 } else { 2.0f32 }
+            c.line(ui.canvas.Pt { x: 11.0, y: 9.5 }, ui.canvas.Pt { x: w - 11.0, y: tip }, ui.canvas.StrokeStyle { width: 1.5, ink })
+        }
+        text(mut v, "state", if on { "ON" } else { "OFF" }, if on { GREEN } else { DIM })
+    }
+}
+/// A row of cells lit up to `level`, 0..1.
+priv fn meter(mut v: ui.View<Msg>, id: str, w: f32, h: f32, level: f32, color: u32) {
+    v.canvas(id, ui.Size { w, h }) { mut c, _ =>
+        let n = std.num.clamp((w / 7.0).to_u64(), 1u64, 200u64)
+        let step = w / n.to_f32()
+        for i in 0..n {
+            let on = level > 0.0 && i.to_f32() < level * n.to_f32()
+            block(mut c, i.to_f32() * step, 0.0, step - 1.0, h, rgb(if on { color } else { LINE }))
+        }
+    }
+}
+
+// --- Sidebar ---
+
+priv fn calendar(s: Studio, mut v: ui.View<Msg>) {
+    panel(mut v, "month", "JANUARY 2027", SIDE - 36.0, .Hug, 0.0) { mut v =>
+        v.col("days", ui.Box { gap: 2.0 }) { mut v =>
+            v.row("week", ui.Box { h: .Fixed(24.0), align: .Center, gap: 2.0 }) { mut v =>
+                for name in WEEK {
+                    v.row(name, ui.Box { w: .Fixed(30.0), justify: .Center }) { mut v => text(mut v, "d", name, FAINT) }
+                }
+            }
+            for row in 0..5u64 {
+                v.row("week$row", ui.Box { gap: 2.0 }) { mut v =>
+                    for col in 0..7u64 {
+                        let cell = row * 7 + col
+                        if cell < 4 {
+                            v.rect("blank$col", ui.Box { w: .Fixed(30.0), h: .Fixed(36.0) })
+                        } else {
+                            let d = cell - 3
+                            let active = d == s.day
+                            let used = has_takes(s, d)
+                            let now = day_status(s, d)
+                            let st = if active { live(mut v, PAPER, PAPER, PAPER) } else { live(mut v, if used { TILE } else { BG }, LINE, if used { LINE } else { TILE }) }
+                            v.col("day$d", ui.Box { w: .Fixed(30.0), h: .Fixed(36.0), align: .Center, justify: .Center, gap: 1.5, style: st }) { mut v =>
+                                v.on_click(.Day(d))
+                                text(mut v, "n", "$d", if active { BG } else if used { PAPER } else { DIM })
+                                art(mut v, "status", STATUS_ART[now], 1.5, if active { BG } else if now == UPCOMING { FAINT } else { STATUS_INK[now] })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn sidebar(s: Studio, mut v: ui.View<Msg>, g: Grid) {
+    v.col("side", ui.Box { w: .Fixed(SIDE), h: .Fill, pad: ui.Insets { left: 18.0, top: 14.0, right: 18.0, bottom: 14.0 }, gap: 14.0 }) { mut v =>
+        // Clear of the window buttons.
+        v.row("logo", ui.Box { h: .Fixed(28.0), align: .Center, gap: 10.0, pad: ui.Insets { left: 62.0 } }) { mut v =>
+            art(mut v, "mark", LOGO_ART, 2.0, GREEN)
+            big(mut v, "brand", "jamjamjam", PAPER)
+        }
+        calendar(s, mut v)
+        panel(mut v, "library", "SAMPLES", SIDE - 36.0, .Fill, 5.0) { mut v =>
+            v.row("top", ui.Box { h: .Fixed(22.0), align: .Center }) { mut v =>
+                text(mut v, "hint", if s.samples.len() == 0 { "TAKES LAND HERE" } else { "DRAG TO TIMELINE" }, DIM)
+                v.space()
+                bracket(mut v, "folder", 52.0, "FILES", .Folder, true)
+            }
+            v.scroll("samples", ui.Box { h: .Fill, gap: 4.0 }) { mut v =>
+                for i in 0..s.samples.len() {
+                    let held = s.drag is .Some(d) && d.from_bin && d.i == i
+                    v.row("sample$i", ui.Box { h: .Fixed(46.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(7.0, 0.0), style: live(mut v, if held { TILE } else { BG }, TILE, LINE) }) { mut v =>
+                        v.on_drag { ev =>
+                            match ev.kind {
+                                .Start => .Some(.Pull { sample: i, x: ev.x, y: ev.y })
+                                .Move => .Some(.Drag(spot(s, g, ev.x - g.x, ev.y - g.y, false)))
+                                .End => .Some(.Drop)
+                                .Cancel => .Some(.Cancel)
+                            }
+                        }
+                        wave(mut v, s.samples[i], 0.0, 1.0, 60.0, 28.0, COLORS[i % 6])
+                        v.col("about", ui.Box { gap: 3.0 }) { mut v =>
+                            text(mut v, "name", "TAKE ${two(i + 1)}", PAPER)
+                            text(mut v, "len", clock(s.samples[i].length), DIM)
+                        }
+                        bracket(mut v, "add", 28.0, "+", .Add(i), true)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// --- Timeline geometry ---
+
+@derive(Copy) priv struct Grid { x: f32, y: f32, w: f32, h: f32, top: u64, rows: u64, most: u64 }
+
+priv fn grid(s: Studio, vw: f32, vh: f32) -> Grid {
+    let x = SIDE + LABEL
+    let y = HEAD + DECK
+    let w = std.num.max(vw - x - GUTTER, 80.0f32)
+    let h = std.num.max(vh - y - FOOT, RULER + LANE)
+    let rows = ((h - RULER) / LANE).to_u64()
+    // One spare lane is always on offer below the last.
+    let most = if s.lanes + 1 > rows { s.lanes + 1 - rows } else { 0 }
+    // Keep the lane being recorded in sight.
+    let top = if s.recording { most } else { std.num.min(s.top, most) }
+    Grid { x, y, w, h, top, rows, most }
+}
+priv fn x_of(s: Studio, g: Grid, t: f64) -> f32 { ((t - s.left) / s.span * g.w.to_f64()).to_f32() }
+priv fn t_of(s: Studio, g: Grid, x: f32) -> f64 { std.num.max(s.left + (x / g.w).to_f64() * s.span, 0.0f64) }
+
+priv fn spot(s: Studio, g: Grid, x: f32, y: f32, free: bool) -> Spot {
+    let floor = RULER + LANE * g.rows.to_f32()
+    let row = if y <= RULER { 0 } else { std.num.min(((y - RULER) / LANE).to_u64(), g.rows - 1) }
+    Spot {
+        t: t_of(s, g, x), lane: g.top + row, x, y, free, most: g.most
+        over: x >= 0.0 && x <= g.w && y >= 0.0 && y <= g.h
+        pan: if x > g.w - 12.0 { 1.0 } else if x < 12.0 && s.left > 0.0 { -1.0 } else { 0.0 }
+        roll: if y < RULER { -1.0 } else if y > floor { 1.0 } else { 0.0 }
+    }
+}
+/// The topmost clip under a point in the timeline.
+priv fn hit(s: Studio, g: Grid, x: f32, y: f32) -> Option<u64> {
+    if y < RULER || y >= RULER + LANE * g.rows.to_f32() || x < 0.0 || x > g.w { return .None }
+    let lane = g.top + ((y - RULER) / LANE).to_u64()
+    for k in 0..s.clips.len() {
+        let i = s.clips.len() - 1 - k
+        let c = s.clips[i]
+        let x0 = x_of(s, g, c.start)
+        let x1 = std.num.max(x_of(s, g, c.start + c.length), x0 + 10.0)
+        if c.lane == lane && x >= x0 && x <= x1 { return .Some(i) }
+    }
+    .None
+}
+
+/// What part of the loop region a point in the strip would pick up.
+priv fn grip_at(s: Studio, g: Grid, x: f32) -> Grip {
+    if s.loop_b <= s.loop_a { return .New }
+    let x0 = x_of(s, g, s.loop_a)
+    let x1 = x_of(s, g, s.loop_b)
+    // Keep some middle to hold on a narrow region.
+    let edge = std.num.min(7.0f32, (x1 - x0) / 4.0)
+    if x < x0 - 5.0 || x > x1 + 5.0 { .New }
+    else if x <= x0 + edge { .Start }
+    else if x >= x1 - edge { .End }
+    else { .Whole }
+}
+
+priv fn point(s: Studio, g: Grid, move e: ui.InputEvent) -> ui.Reply<Msg> {
+    let p = spot(s, g, e.x, e.y, e.mods.cmd)
+    match e.kind {
+        .Down { button: .Left, .. } => {
+            if e.y < STRIP { return .Send(.LoopGrab { grip: grip_at(s, g, e.x), at: p }) }
+            if hit(s, g, e.x, e.y) is .Some(i) { return .Send(.Grab { clip: i, at: p }) }
+            .Send(.Scrub(p.t))
+        }
+        .Move => {
+            if s.drag is .Some(_) { return .Send(.Drag(p)) }
+            if s.loop_drag is .Some(_) { return .Send(.LoopMove(p)) }
+            if s.scrub { return .Send(.Scrub(p.t)) }
+            let over = hit(s, g, e.x, e.y)
+            if over == s.hover { .Take } else { .Send(.Hover(over)) }
+        }
+        .Up { button: .Left } => if s.drag is .Some(_) { .Send(.Drop) } else if s.loop_drag is .Some(_) { .Send(.LoopDrop) } else if s.scrub { .Send(.ScrubEnd) } else { .Take }
+        .Cancel => .Send(.Cancel)
+        .Leave => if s.hover is .Some(_) { .Send(.Hover(.None)) } else { .Take }
+        .Wheel { dx, dy, .. } => {
+            if e.mods.cmd {
+                return .Send(.Zoom { by: std.num.clamp(1.0 + dy.to_f64() * 0.01, 0.7f64, 1.4f64), at: p.t })
+            }
+            let ax = if dx < 0.0 { -dx } else { dx }
+            let ay = if dy < 0.0 { -dy } else { dy }
+            if ax > ay || e.mods.shift {
+                let d = if ax > ay { dx } else { dy }
+                return .Send(.Pan((d / g.w).to_f64() * s.span))
+            }
+            .Send(.Roll { dy, most: g.most })
+        }
+        _ => .Pass
+    }
+}
+
+// --- Timeline drawing ---
+
+priv fn line(mut c: ui.canvas.Ctx, x: f32, top: f32, bottom: f32, w: f32, ink: ui.Color) {
+    c.line(ui.canvas.Pt { x, y: top }, ui.canvas.Pt { x, y: bottom }, ui.canvas.StrokeStyle { width: w, ink })
+}
+/// Bars for the part of a sample between `from` and `to`, both 0..1.
+priv fn wave(mut v: ui.View<Msg>, sample: Sample, from: f32, to: f32, w: f32, h: f32, color: u32) {
+    v.canvas("wave", ui.Size { w, h }) { mut c, _ =>
+        // A canvas holds 256 strokes.
+        let n = std.num.clamp((w / 3.0).to_u64(), 1u64, 250u64)
+        let step = w / n.to_f32()
+        for k in 0..n {
+            let a = ((from + (to - from) * k.to_f32() / n.to_f32()) * 512.0).to_u64()
+            let b = ((from + (to - from) * (k + 1).to_f32() / n.to_f32()) * 512.0).to_u64()
+            let peak = 0.0f32
+            for j in std.num.min(a, 511u64)..std.num.min(std.num.max(b, a + 1), 512u64) { peak = std.num.max(peak, sample.peaks[j]) }
+            // Whole points, so the shape steps like the rest of the pixels.
+            let r = std.num.max((peak * h / 2.0).to_u64().to_f32(), 1.0f32)
+            line(mut c, (k.to_f32() + 0.5) * step, h / 2.0 - r, h / 2.0 + r, step * 0.67, rgb(color))
+        }
+    }
+}
+/// Place one child at a point inside a stack.
+priv fn at(x: f32, y: f32) -> ui.Box {
+    ui.Box { h: .Fill, pad: ui.Insets { left: std.num.max(x, 0.0f32), top: std.num.max(y, 0.0f32) } }
+}
+
+priv fn clip(s: Studio, mut v: ui.View<Msg>, g: Grid, id: str, c: Clip, selected: bool, hover: bool, lifted: bool) {
+    if c.lane < g.top || c.lane >= g.top + g.rows { return }
+    let .Some(sample) = s.samples.get_view(c.sample) else { return }
+    let full0 = x_of(s, g, c.start)
+    let full1 = std.num.max(x_of(s, g, c.start + c.length), full0 + 10.0)
+    let x0 = std.num.max(full0, 0.0f32)
+    let x1 = std.num.min(full1, g.w)
+    if x1 - x0 < 1.0 { return }
+    let w = x1 - x0
+    let h = LANE - 10.0
+    let color = if c.mute { FAINT } else { COLORS[c.sample % 6] }
+    let strong = selected || lifted
+    let st = v.style(ui.Style {
+        bg: .Some(rgb(if strong { TILE } else { PANEL })), clip_children: true
+        border_w: if strong { 2.0 } else { 1.0 }, border: .Some(rgb(if strong { PAPER } else if hover { DIM } else { color }))
+        opacity: if lifted { 0.9 } else { 1.0 }
+    })
+    v.row(id, at(x0, RULER + (c.lane - g.top).to_f32() * LANE + 5.0)) { mut v =>
+        v.col("body", ui.Box { w: .Fixed(w), h: .Fixed(h), style: st }) { mut v =>
+            v.row("bar", ui.Box { h: .Fixed(15.0), align: .Center, pad: ui.Insets.xy(5.0, 0.0), style: surface(mut v, if strong { PAPER } else { color }) }) { mut v =>
+                if w > 70.0 { text(mut v, "name", if c.mute { "MUTED ${two(c.sample + 1)}" } else { "TAKE ${two(c.sample + 1)}" }, BG) }
+                else if w > 26.0 { text(mut v, "name", two(c.sample + 1), BG) }
+                if w > 150.0 {
+                    v.space()
+                    text(mut v, "len", clock(if lifted { c.start } else { c.length }), BG)
+                }
+            }
+            let whole = full1 - full0
+            wave(mut v, sample, (x0 - full0) / whole, (x1 - full0) / whole, w, h - 17.0, color)
+        }
+    }
+}
+
+priv fn stamp(t: f64, step: f64) -> str {
+    let n = t.to_u64()
+    if step < 1.0 { "${n / 60}:${two(n % 60)}.${(t * 10.0 + 0.5).to_u64() % 10}" } else { "${n / 60}:${two(n % 60)}" }
+}
+
+priv fn loop_region(s: Studio, mut v: ui.View<Msg>, g: Grid) {
+    let h = STRIP - 4.0
+    v.rect("strip", ui.Box { h: .Fixed(h), style: framed(mut v, BG, TILE) })
+    if s.loop_b <= s.loop_a {
+        v.row("loophint", at(6.0, 1.0)) { mut v => text(mut v, "t", "DRAG HERE TO SET A LOOP", FAINT) }
+        return
+    }
+    let x0 = std.num.max(x_of(s, g, s.loop_a), 0.0f32)
+    let x1 = std.num.min(x_of(s, g, s.loop_b), g.w)
+    if x1 - x0 < 1.0 { return }
+    let on = s.loop_on && !s.recording
+    let color = if on { BLUE } else { FAINT }
+    let foot = std.num.min(RULER + LANE * (s.lanes + 1 - g.top).to_f32(), g.h)
+    if on {
+        let tint = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(BLUE, 0.02)) })
+        v.row("looptint", at(x0, RULER)) { mut v => v.rect("fill", ui.Box { w: .Fixed(x1 - x0), h: .Fixed(foot - RULER), style: tint }) }
+    }
+    v.canvas("loop", ui.Size { w: g.w, h: g.h }) { mut c, _ =>
+        dither(mut c, x0, 0.0, x1 - x0, h, 2.0, ui.Color.from_rgb(color, 0.7))
+        for t in [s.loop_a, s.loop_b] {
+            let x = x_of(s, g, t)
+            if x < 0.0 || x > g.w { continue }
+            block(mut c, if t == s.loop_a { x } else { x - 3.0 }, 0.0, 3.0, h, rgb(color))
+            if on { line(mut c, x, h, foot, 1.0, ui.Color.from_rgb(BLUE, 0.45)) }
+        }
+    }
+    if x1 - x0 > 110.0 {
+        v.row("looplabel", at((x0 + x1) / 2.0 - 50.0, 0.0)) { mut v => tag(mut v, "len", "LOOP ${clock(s.loop_b - s.loop_a)}", color) }
+    }
+}
+
+/// A stippled trail behind the moving playhead, under the clips.
+priv fn trail(s: Studio, mut v: ui.View<Msg>, g: Grid) {
+    let x = x_of(s, g, s.head)
+    if !s.playing || x < 1.0 || x > g.w { return }
+    let w = std.num.min(24.0f32, x)
+    let foot = std.num.min(RULER + LANE * (s.lanes + 1 - g.top).to_f32(), g.h)
+    v.row("trail", at(x - w, RULER)) { mut v =>
+        v.canvas("dots", ui.Size { w, h: foot - RULER }) { mut c, _ => dither(mut c, 0.0, 0.0, w, foot - RULER, 4.0, ui.Color.from_rgb(DIM, 0.4)) }
+    }
+}
+/// The playhead and its flag.
+priv fn playhead(s: Studio, mut v: ui.View<Msg>, g: Grid) {
+    let x = x_of(s, g, s.head)
+    if x < 0.0 || x > g.w { return }
+    let nub = std.num.min(3.0f32, x)
+    v.row("playhead", at(x - nub, 0.0)) { mut v =>
+        v.canvas("line", ui.Size { w: 6.0, h: g.h }) { mut c, _ =>
+            line(mut c, nub, STRIP + 2.0, g.h, 1.5, rgb(PAPER))
+            block(mut c, 0.0, STRIP, 6.0, 6.0, rgb(PAPER))
+        }
+    }
+    if x < g.w - 44.0 {
+        v.row("flag", at(x + 5.0, STRIP + 3.0)) { mut v => tag(mut v, "now", if s.recording { "REC" } else { "NOW" }, if s.recording { RED } else { GREEN }) }
+    }
+}
+
+priv fn timeline(s: Studio, mut v: ui.View<Msg>, g: Grid) {
+    let step = tick_step(s.span)
+    v.stack("grid", ui.Box { w: .Fixed(g.w), h: .Fixed(g.h) }) { mut v =>
+        v.col("lanes", ui.Box { pad: ui.Insets { top: RULER } }) { mut v =>
+            for r in 0..g.rows {
+                let lane = g.top + r
+                if lane > s.lanes { continue }
+                let target = s.drag is .Some(d) && d.moved && (d.over || !d.from_bin) && d.lane == lane
+                let st = framed(mut v, if target { TILE } else { BG }, if target { PINK } else { TILE })
+                v.col("lane$r", ui.Box { h: .Fixed(LANE), pad: ui.Insets.xy(0.0, 1.0) }) { mut v =>
+                    v.rect("fill", ui.Box { h: .Fixed(LANE - 2.0), style: st })
+                }
+            }
+        }
+        v.canvas("rules", ui.Size { w: g.w, h: g.h }) { mut c, _ =>
+            let k = (s.left / step * 5.0).to_u64()
+            let foot = std.num.min(RULER + LANE * (s.lanes + 1 - g.top).to_f32(), g.h)
+            block(mut c, 0.0, RULER - 1.0, g.w, 1.0, rgb(DIM))
+            for j in k..(k + 60) {
+                let x = x_of(s, g, j.to_f64() * step / 5.0)
+                if x < 0.0 || x > g.w { continue }
+                let major = j % 5 == 0
+                line(mut c, x, if major { RULER - 8.0 } else { RULER - 4.0 }, RULER, 1.0, rgb(DIM))
+                if major { line(mut c, x, RULER, foot, 1.0, ui.Color.from_rgb(LINE, 0.55)) }
+            }
+        }
+        let first = (s.left / step).to_u64()
+        for j in 0..12u64 {
+            let t = (first + j).to_f64() * step
+            let x = x_of(s, g, t)
+            if x < 0.0 || x > g.w - 36.0 { continue }
+            v.row("tick$j", at(x + 3.0, STRIP + 4.0)) { mut v => text(mut v, "t", stamp(t, step), DIM) }
+        }
+
+        loop_region(s, mut v, g)
+        trail(s, mut v, g)
+
+        let held: Option<Drag> = if s.drag is .Some(d) && d.moved { .Some(d) } else { .None }
+        for i in 0..s.clips.len() {
+            if held is .Some(d) && !d.from_bin && d.i == i { continue }
+            clip(s, mut v, g, "clip$i", s.clips[i], s.sel is .Some(k) && k == i, s.hover is .Some(k) && k == i, false)
+        }
+        if s.recording {
+            let x0 = std.num.max(x_of(s, g, s.origin), 0.0f32)
+            let x1 = std.num.min(x_of(s, g, s.head), g.w)
+            if x1 > x0 {
+                v.row("take", at(x0, RULER + (s.lanes - g.top).to_f32() * LANE + 5.0)) { mut v =>
+                    v.canvas("body", ui.Size { w: x1 - x0, h: LANE - 10.0 }) { mut c, _ =>
+                        dither(mut c, 0.0, 0.0, x1 - x0, LANE - 10.0, 2.0, ui.Color.from_rgb(RED, 0.8))
+                    }
+                }
+            }
+        }
+        if held is .Some(d) {
+            if d.over || !d.from_bin {
+                let sample = if d.from_bin { d.i } else { s.clips[d.i].sample }
+                let c = Clip { sample, start: d.at, length: d.length, lane: d.lane, mute: !d.from_bin && s.clips[d.i].mute }
+                clip(s, mut v, g, "held", c, false, false, true)
+            }
+        }
+        if s.clips.len() == 0 && !s.recording && held is .None {
+            v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 12.0 }) { mut v =>
+                art(mut v, "mark", LOGO_ART, 4.0, GREEN)
+                big(mut v, "title", if s.samples.len() == 0 { "RECORD YOUR FIRST LAYER" } else { "DRAG A SAMPLE FROM THE LEFT" }, PAPER)
+                text(mut v, "desc", "PRESS R TO START AND STOP. EACH TAKE LANDS ON ITS OWN LAYER.", DIM)
+            }
+        }
+        playhead(s, mut v, g)
+    }
+    v.on_input { move e => point(s, g, move e) }
+}
+
+priv fn labels(s: Studio, mut v: ui.View<Msg>, g: Grid) {
+    v.col("labels", ui.Box { w: .Fixed(LABEL), h: .Fixed(g.h), pad: ui.Insets { top: RULER } }) { mut v =>
+        for r in 0..g.rows {
+            let lane = g.top + r
+            if lane > s.lanes { continue }
+            v.row("label$r", ui.Box { h: .Fixed(LANE), align: .Center, pad: ui.Insets { left: 18.0, right: 10.0 } }) { mut v =>
+                if lane < s.lanes {
+                    let count = 0u64
+                    let mute = true
+                    for c in s.clips { if c.lane == lane { count += 1; if !c.mute { mute = false } } }
+                    v.col("about", ui.Box { gap: 4.0 }) { mut v =>
+                        text(mut v, "name", "LAYER ${lane + 1}", if mute { DIM } else { PAPER })
+                        text(mut v, "count", if count == 1 { "1 CLIP" } else { "$count CLIPS" }, FAINT)
+                    }
+                    v.row("mute", ui.Box { w: .Fixed(24.0), h: .Fixed(24.0), align: .Center, justify: .Center, style: live(mut v, PANEL, LINE, LINE) }) { mut v =>
+                        v.on_click(.Mute(lane))
+                        art(mut v, "icon", if mute { MUTED_ART } else { SOUND_ART }, 1.5, if mute { RED } else { GREEN })
+                    }
+                } else {
+                    text(mut v, "next", if s.recording { "RECORDING" } else { "NEW LAYER" }, if s.recording { RED } else { FAINT })
+                }
+            }
+        }
+    }
+}
+
+// --- Control deck ---
+
+/// Panel widths. The transport takes whatever the others leave.
+@derive(Copy) priv struct Deck { tight: bool, xport: f32, input: f32, mode: f32, view: f32, clip: f32 }
+priv fn deck_of(vw: f32) -> Deck {
+    let room = vw - SIDE - 18.0 - GUTTER
+    let d = if room < 930.0 { Deck { tight: true, xport: 0.0, input: 126.0, mode: 110.0, view: 98.0, clip: 100.0 } }
+        else { Deck { tight: false, xport: 0.0, input: 176.0, mode: 140.0, view: 148.0, clip: 146.0 } }
+    Deck { xport: std.num.max(room - d.input - d.mode - d.view - d.clip - 32.0, 200.0f32), ..d }
+}
+
+priv fn transport(s: Studio, mut v: ui.View<Msg>, d: Deck) {
+    let w = d.xport - 14.0
+    let playing = s.playing && !s.recording
+    panel(mut v, "xport", "XPORT", d.xport, .Fixed(DECK - 14.0), 6.0) { mut v =>
+        v.row("readout", ui.Box { h: .Fixed(24.0), align: .Center, gap: 8.0 }) { mut v =>
+            v.row("time", ui.Box { w: .Fixed(120.0), h: .Fixed(24.0), align: .Center, justify: .Center, style: surface(mut v, if s.recording { RED } else { PAPER }) }) { mut v =>
+                big(mut v, "clock", clock(s.head), BG)
+            }
+            v.col("state", ui.Box { gap: 1.0 }) { mut v =>
+                let (word, ink) = if s.recording { ("RECORDING", RED) } else if s.pending { ("WAITING", PINK) } else if s.playing { ("PLAYING", GREEN) } else { ("STOPPED", DIM) }
+                text(mut v, "now", word, ink)
+                text(mut v, "end", "/ ${clock(s.end)}", DIM)
+            }
+        }
+        // Without room for the key labels, the first pad is only an icon.
+        let first = if d.tight { 44.0f32 } else { (w - 12.0) * 0.3 }
+        let rest = (w - 12.0 - first) / 2.0
+        v.row("pads", ui.Box { gap: 6.0 }) { mut v =>
+            pad(mut v, "rewind", first, .Stop, REWIND_ART, "", if d.tight { "" } else { "HOME" }, BLUE, false)
+            pad(mut v, "play", rest, .Play, if playing { PAUSE_ART } else { PLAY_ART }, if playing { "PAUSE" } else { "PLAY" }, if d.tight { "" } else { "SPC" }, GREEN, playing)
+            pad(mut v, "record", rest, .Record, if s.recording { STOP_ART } else { REC_ART }, if s.recording { "FINISH" } else { "REC" }, if d.tight { "" } else { "R" }, RED, s.recording)
+        }
+        meter(mut v, "progress", w, 6.0, if s.end > 0.0 { (s.head / s.end).to_f32() } else { 0.0 }, if s.recording { RED } else { BLUE })
+    }
+}
+
+priv fn input_deck(s: Studio, mut v: ui.View<Msg>, d: Deck) {
+    let w = d.input - 14.0
+    let full = if s.input == 0 || s.input >= s.inputs.len() { "System default" } else { s.inputs[s.input] }
+    let gone = full.ends_with(" (not connected)")
+    let level = std.num.clamp(std.f32.sqrt(s.level), 0.0f32, 1.0f32)
+    let hot = s.level > 0.98
+    panel(mut v, "input", "INPUT", d.input, .Fixed(DECK - 14.0), 6.0) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(rgb(if s.menu { TILE } else { BG })), hover_bg: .Some(rgb(if s.recording { BG } else { TILE })) })
+        v.stack("choose", ui.Box { w: .Fixed(w), h: .Fixed(22.0), style: st }) { mut v =>
+            if !s.recording { v.on_click(.Menu) }
+            brackets(mut v, w, 22.0, if s.recording { LINE } else { PINK })
+            v.row("face", ui.Box { h: .Fill, align: .Center, pad: ui.Insets.xy(9.0, 0.0) }) { mut v =>
+                let name = ui.tokens.fit(full.replace(" (not connected)", ""), if d.tight { 11 } else { 18 }, .Right)
+                text(mut v, "name", name, if gone { RED } else { PAPER })
+                v.space()
+                if !s.recording { v.row("more", ui.Box { w: .Fixed(5.0) }) { mut v => art(mut v, "down", DOWN_ART, 1.0, PINK) } }
+            }
+        }
+        v.row("value", ui.Box { h: .Fixed(15.0), align: .Center, gap: 6.0 }) { mut v =>
+            text(mut v, "name", "LEVEL", DIM)
+            tag(mut v, "n", two((level * 99.0).to_u64()), if hot { RED } else { PAPER })
+        }
+        // Peaks are spread out so that quiet playing still shows.
+        meter(mut v, "level", w, 10.0, level, if hot { RED } else { GREEN })
+        let (word, ink) = if gone { ("UNPLUGGED", RED) } else if s.recording { ("LIVE", RED) } else { ("READY", GREEN) }
+        v.row("state", ui.Box { h: .Fixed(14.0), align: .Center, gap: 5.0 }) { mut v =>
+            v.rect("lamp", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: surface(mut v, ink) })
+            text(mut v, "word", word, ink)
+        }
+    }
+}
+
+priv fn mode_deck(s: Studio, mut v: ui.View<Msg>, d: Deck) {
+    panel(mut v, "mode", "MODE", d.mode, .Fixed(DECK - 14.0), 6.0) { mut v =>
+        switch(mut v, "snap", "SNAP", .Snap, s.snap, d.tight)
+        switch(mut v, "loop", "LOOP", .Loop, s.loop_on, d.tight)
+        v.row("length", ui.Box { h: .Fixed(15.0), align: .Center, gap: 6.0 }) { mut v =>
+            if s.loop_b > s.loop_a {
+                if !d.tight { text(mut v, "name", "LEN", DIM) }
+                tag(mut v, "len", clock(s.loop_b - s.loop_a), if s.loop_on { BLUE } else { FAINT })
+            } else { text(mut v, "none", "NO REGION", FAINT) }
+        }
+    }
+}
+
+priv fn view_deck(s: Studio, mut v: ui.View<Msg>, d: Deck) {
+    // Zoom around the playhead when it is in view, otherwise the middle.
+    let mid = if s.head >= s.left && s.head <= s.left + s.span { s.head } else { s.left + s.span / 2.0 }
+    let w = d.view - 14.0
+    panel(mut v, "view", "VIEW", d.view, .Fixed(DECK - 14.0), 6.0) { mut v =>
+        v.row("zoom", ui.Box { h: .Fixed(22.0), align: .Center }) { mut v =>
+            bracket(mut v, "out", 26.0, "-", .Zoom { by: 1.5, at: mid }, s.span < MAX_SPAN)
+            v.space()
+            let sec = (s.span + 0.5).to_u64()
+            tag(mut v, "span", if sec < 100 { "${sec}s" } else { "${sec / 60}m" }, PAPER)
+            v.space()
+            bracket(mut v, "in", 26.0, "+", .Zoom { by: 1.0 / 1.5, at: mid }, s.span > MIN_SPAN)
+        }
+        bracket(mut v, "fit", w, if d.tight { "FIT" } else { "FIT DAY" }, .Fit, true)
+        text(mut v, "range", "${stamp(s.left, 1.0)} > ${stamp(s.left + s.span, 1.0)}", DIM)
+    }
+}
+
+priv fn clip_deck(s: Studio, mut v: ui.View<Msg>, d: Deck) {
+    let any = s.sel is .Some(_) && !s.recording
+    let w = d.clip - 14.0
+    panel(mut v, "clips", "CLIP", d.clip, .Fixed(DECK - 14.0), 6.0) { mut v =>
+        v.row("which", ui.Box { h: .Fixed(15.0), align: .Center, gap: 6.0 }) { mut v =>
+            if s.sel is .Some(i) && i < s.clips.len() {
+                let c = s.clips[i]
+                tag(mut v, "take", "TAKE ${two(c.sample + 1)}", COLORS[c.sample % 6])
+                if !d.tight { text(mut v, "at", clock(if s.drag is .Some(g) && g.moved { g.at } else { c.start }), PAPER) }
+            } else { text(mut v, "none", "NONE", FAINT) }
+        }
+        v.row("act", ui.Box { gap: 6.0 }) { mut v =>
+            bracket(mut v, "copy", (w - 6.0) / 2.0, if d.tight { "DUP" } else { "DUP ⌘D" }, .Duplicate, any)
+            bracket(mut v, "delete", (w - 6.0) / 2.0, "DEL", .Delete, any)
+        }
+        bracket(mut v, "undo", w, if d.tight { "UNDO" } else { "UNDO ⌘Z" }, .Undo, s.can_undo && !s.recording)
+    }
+}
+
+priv fn deck(s: Studio, mut v: ui.View<Msg>) {
+    let d = deck_of(v.width())
+    v.row("deck", ui.Box { h: .Fixed(DECK), gap: 8.0, pad: ui.Insets { left: 18.0, right: GUTTER } }) { mut v =>
+        transport(s, mut v, d)
+        input_deck(s, mut v, d)
+        mode_deck(s, mut v, d)
+        view_deck(s, mut v, d)
+        clip_deck(s, mut v, d)
+    }
+}
+
+// --- Menus ---
+
+priv struct Choice { icon: str, color: u32, label: str, on: bool, msg: Msg }
+
+/// A list of choices over everything else. A click anywhere outside closes it.
+priv fn menu(mut v: ui.View<Msg>, x: f32, y: f32, w: f32, title: str, close: Msg, choices: Vec<Choice>) {
+    v.stack("menu", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true }) }) { mut v =>
+        v.key(.Escape, ui.Mods {}, close)
+        v.rect("outside", ui.Box { h: .Fill })
+        v.on_click(close)
+        v.row("place", at(x, y)) { mut v =>
+            panel(mut v, "list", title, w, .Hug, 0.0) { mut v =>
+                v.col("rows", ui.Box {}) { mut v =>
+                    for i in 0..choices.len() {
+                        let c = choices[i]
+                        let row = v.style(ui.Style { bg: .Some(rgb(if c.on { TILE } else { BG })), hover_bg: .Some(rgb(LINE)) })
+                        v.row("choice$i", ui.Box { h: .Fixed(28.0), align: .Center, gap: 9.0, pad: ui.Insets.xy(9.0, 0.0), style: row }) { mut v =>
+                            v.on_click(c.msg)
+                            if c.icon != "" { art(mut v, "icon", c.icon, 1.5, c.color) }
+                            text(mut v, "name", c.label, PAPER)
+                            v.space()
+                            if c.on { v.rect("on", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: surface(mut v, GREEN) }) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn input_menu(s: Studio, mut v: ui.View<Msg>) {
+    let w = 340.0f32
+    let choices: Vec<Choice> = []
+    for i in 0..s.inputs.len() {
+        choices.push(Choice { icon: "", color: PAPER, label: ui.tokens.fit(s.inputs[i], 40, .Right), on: i == s.input, msg: .Input(i) })
+    }
+    menu(mut v, SIDE + 18.0 + deck_of(v.width()).xport + 8.0, HEAD + 48.0, w, "RECORD FROM", .Menu, choices)
+}
+
+priv const STATUS_W: f32 = 138.0
+priv const EXPORT_W: f32 = 84.0
+
+priv fn status_menu(s: Studio, mut v: ui.View<Msg>) {
+    let dated = dated_status(s.day, s.today, has_takes(s, s.day))
+    let now = chosen_status(s, s.day)
+    let choices: Vec<Choice> = [Choice { icon: STATUS_ART[AUTO], color: DIM, label: "AUTOMATIC (${STATUS[dated]})", on: now == AUTO, msg: .Status(AUTO) }]
+    for i in UPCOMING..PAST_DUE + 1 {
+        choices.push(Choice { icon: STATUS_ART[i], color: STATUS_INK[i], label: STATUS[i], on: now == i, msg: .Status(i) })
+    }
+    let w = STATUS_W + 8.0 + EXPORT_W
+    menu(mut v, v.width() - GUTTER - w, 44.0, w, "STATUS / JANUARY ${s.day}", .Statuses, choices)
+}
+
+// --- Heading and footer ---
+
+priv fn heading(s: Studio, mut v: ui.View<Msg>) {
+    v.row("heading", ui.Box { h: .Fixed(HEAD), align: .Center, gap: 8.0, pad: ui.Insets { left: 18.0, right: GUTTER } }) { mut v =>
+        v.row("day", ui.Box { w: .Fixed(36.0), h: .Fixed(24.0), align: .Center, justify: .Center, style: surface(mut v, PAPER) }) { mut v =>
+            big(mut v, "n", two(s.day), BG)
+        }
+        big(mut v, "name", "${NAMES[weekday(s.day)]}, JANUARY ${s.day}", PAPER)
+        v.space()
+        let now = day_status(s, s.day)
+        v.row("status", ui.Box { w: .Fixed(STATUS_W), h: .Fixed(24.0), align: .Center, gap: 7.0, pad: ui.Insets.xy(8.0, 0.0), style: live(mut v, if s.choosing { TILE } else { BG }, TILE, STATUS_INK[now]) }) { mut v =>
+            v.on_click(.Statuses)
+            art(mut v, "icon", STATUS_ART[now], 1.5, STATUS_INK[now])
+            text(mut v, "name", STATUS[now], STATUS_INK[now])
+            v.space()
+            art(mut v, "more", DOWN_ART, 1.0, DIM)
+        }
+        let on = can_export(s) && !s.recording && s.exporting == 0
+        v.row("export", ui.Box { w: .Fixed(EXPORT_W), h: .Fixed(24.0), align: .Center, justify: .Center, gap: 7.0, style: live(mut v, BG, if on { TILE } else { BG }, if on { DIM } else { TILE }) }) { mut v =>
+            if on { v.on_click(.Export) }
+            art(mut v, "icon", EXPORT_ART, 1.0, if on { PAPER } else { FAINT })
+            text(mut v, "name", "EXPORT", if on { PAPER } else { FAINT })
+        }
+    }
+}
+
+/// Something worth saying in words, or nothing.
+priv fn notice(s: Studio) -> str {
+    match s.error {
+        1 => "Cannot read or save this session. Check your Music folder permissions."
+        2 => "Waiting for microphone access…"
+        3 => "Allow microphone access in System Settings → Privacy & Security."
+        4 => "Recording failed. Check your microphone and available disk space."
+        5 => "Playback failed. Check the WAV files and your audio output."
+        6 => "Open jamjamjam.app to enable microphone recording."
+        7 => "The input was disconnected. The take up to that point is saved."
+        8 => "The chosen input is not connected. Plug it in or pick another."
+        9 => "Export failed. Check the available disk space and this day's WAV files."
+        _ => if s.recording { if s.loop_on { "Recording straight through, without looping. Press R to finish." } else { "Recording. Press R to finish and return to the start of this take." } }
+            else if s.exporting == 1 { "Choose where to save January ${s.day}." }
+            else if s.exporting == 2 { "Exporting January ${s.day}…" }
+            else if s.exported { "January ${s.day} exported." }
+            else if s.drag is .Some(d) && d.moved { "Drop on any layer. Hold ⌘ to place freely." }
+            else if s.loop_drag is .Some(d) && d.moved { "Loop ${clock(s.loop_a)} to ${clock(s.loop_b)}. Hold ⌘ to place freely." }
+            else { "" }
+    }
+}
+
+priv fn hint(mut v: ui.View<Msg>, key: str, word: str, color: u32) {
+    v.row(word, ui.Box { w: .Hug, align: .Center, gap: 5.0 }) { mut v =>
+        tag(mut v, "key", key, color)
+        text(mut v, "word", word, DIM)
+    }
+}
+
+priv fn footer(s: Studio, mut v: ui.View<Msg>) {
+    v.row("foot", ui.Box { h: .Fixed(FOOT), align: .Center, gap: 12.0, pad: ui.Insets { left: 18.0 } }) { mut v =>
+        let words = notice(s)
+        if words != "" {
+            if s.error > 0 { tag(mut v, "err", if s.error == 2 { "MIC" } else { "ERR" }, RED) }
+            text(mut v, "notice", words, if s.error > 0 { RED } else { PAPER })
+        } else if s.sel is .Some(_) {
+            hint(mut v, "← →", "NUDGE", BLUE)
+            hint(mut v, "⇧L", "LOOP CLIP", GREEN)
+            hint(mut v, "⌘D", "COPY", PINK)
+            hint(mut v, "M", "MUTE", BLUE)
+            hint(mut v, "DEL", "REMOVE", RED)
+            hint(mut v, "⌘Z", "UNDO", GREEN)
+        } else {
+            hint(mut v, "R", "RECORD", RED)
+            hint(mut v, "SPACE", "PLAY", GREEN)
+            hint(mut v, "HOME", "REWIND", BLUE)
+            hint(mut v, "L", "LOOP", PINK)
+            hint(mut v, "⌘E", "EXPORT", BLUE)
+            hint(mut v, "⌘SCROLL", "ZOOM", GREEN)
+        }
+    }
+}
+
+priv fn keys(mut v: ui.View<Msg>) {
+    let cmd = ui.Mods { cmd: true }
+    v.key(.Space, ui.Mods {}, .Play)
+    v.key(.Char { ch: 114 }, ui.Mods {}, .Record)
+    v.key(.Home, ui.Mods {}, .Stop)
+    v.key(.Char { ch: 109 }, ui.Mods {}, .MuteSel)
+    v.key(.Char { ch: 108 }, ui.Mods {}, .Loop)
+    v.key(.Char { ch: 76 }, ui.Mods { shift: true }, .LoopSel)
+    v.key(.Backspace, ui.Mods {}, .Delete)
+    v.key(.Delete, ui.Mods {}, .Delete)
+    v.key(.Escape, ui.Mods {}, .Cancel)
+    v.key(.Left, ui.Mods {}, .Nudge(-1.0))
+    v.key(.Right, ui.Mods {}, .Nudge(1.0))
+    v.key(.Char { ch: 100 }, cmd, .Duplicate)
+    v.key(.Char { ch: 122 }, cmd, .Undo)
+    v.key(.Char { ch: 101 }, cmd, .Export)
+}
+
+priv fn draw(s: Studio, mut v: ui.View<Msg>) {
+    let g = grid(s, v.width(), v.height())
+    let root = surface(mut v, BG)
+    v.stack("root", ui.Box { h: .Fill, style: root }) { mut v =>
+        keys(mut v)
+        v.row("window", ui.Box { h: .Fill }) { mut v =>
+            sidebar(s, mut v, g)
+            v.col("studio", ui.Box { h: .Fill }) { mut v =>
+                heading(s, mut v)
+                deck(s, mut v)
+                v.row("arrange", ui.Box { h: .Fixed(g.h) }) { mut v =>
+                    labels(s, mut v, g)
+                    timeline(s, mut v, g)
+                }
+                footer(s, mut v)
+            }
+        }
+        if s.menu { input_menu(s, mut v) }
+        if s.choosing { status_menu(s, mut v) }
+        // A sample on its way from the bin follows the pointer until it is over the timeline.
+        if s.drag is .Some(d) && d.from_bin && d.moved && !d.over {
+            v.row("ghost", at(d.x + g.x + 10.0, d.y + g.y + 6.0)) { mut v => tag(mut v, "chip", "TAKE ${two(d.i + 1)}", COLORS[d.i % 6]) }
+        }
+    }
+}
