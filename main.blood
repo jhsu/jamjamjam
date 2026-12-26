@@ -603,39 +603,32 @@ priv fn start(mut s: Studio, record: bool, mut cmds: ui.Cmds<Msg>) needs { Audio
     if s.playing || s.pending { cmds.after(std.time.millis(33), .Tick(s.epoch)) }
 }
 
-/// Change the arrangement, picking playback back up where it was.
-priv fn edit(mut s: Studio, op: u64, i: u64, at: f64, lane: u64, mut cmds: ui.Cmds<Msg>) needs { Audio } {
-    change(mut s, op, i, at, lane, 0.0, 0.0, mut cmds)
+/// Apply edits to upcoming audio without resetting the transport.
+priv fn edit(mut s: Studio, op: u64, i: u64, at: f64, lane: u64) needs { Audio } {
+    change(mut s, op, i, at, lane, 0.0, 0.0)
 }
-priv fn crop(mut s: Studio, i: u64, start: f64, from: f64, length: f64, mut cmds: ui.Cmds<Msg>) needs { Audio } {
-    change(mut s, 7, i, start, 0, from, length, mut cmds)
+priv fn crop(mut s: Studio, i: u64, start: f64, from: f64, length: f64) needs { Audio } {
+    change(mut s, 7, i, start, 0, from, length)
 }
-priv fn change(mut s: Studio, op: u64, i: u64, at: f64, lane: u64, from: f64, length: f64, mut cmds: ui.Cmds<Msg>) needs { Audio } {
+priv fn change(mut s: Studio, op: u64, i: u64, at: f64, lane: u64, from: f64, length: f64) needs { Audio } {
     s.trim = .None
     if s.recording || s.pending { return }
-    let resume = s.playing
-    let origin = s.origin
-    stop(mut s)
     s.error = Audio.edit(op, i, at, lane, from, length)
     refresh(mut s)
-    if resume && can_resume(s) {
-        start(mut s, false, mut cmds)
-        s.origin = origin
+    check_edit(mut s)
+}
+
+priv fn check_edit(mut s: Studio) needs { Audio } {
+    if s.playing && (s.end == 0.0 || s.error != 0) {
+        let error = s.error
+        stop(mut s)
+        s.error = error
     }
 }
 
-/// Save the loop region, and bring playback into line with it.
-priv fn set_loop(mut s: Studio, on: bool, mut cmds: ui.Cmds<Msg>) needs { Audio } {
-    let resume = s.playing
-    let origin = s.origin
-    let used = s.loop_on || on
-    if resume && used { stop(mut s) }
+priv fn set_loop(mut s: Studio, on: bool) needs { Audio } {
     s.loop_on = on
     s.error = Audio.set_loop(s.loop_a, s.loop_b, if on { 1 } else { 0 })
-    if resume && used && can_resume(s) {
-        start(mut s, false, mut cmds)
-        s.origin = origin
-    }
 }
 
 priv fn set_tempo(mut s: Studio, bpm: f64) needs { Audio } {
@@ -660,16 +653,10 @@ priv fn answer_agents(mut s: Studio, mut cmds: ui.Cmds<Msg>) needs { Audio } {
         let held: Option<u64> = if sel < s.clips.len() { .Some(Audio.info(sel, 8).to_u64()) } else { .None }
         match call {
             REARRANGE => {
-                let resume = s.playing
-                let origin = s.origin
-                stop(mut s)
                 s.error = Audio.agent_apply()
                 keep_up(mut s, held)
+                check_edit(mut s)
                 Audio.agent_done(s.error)
-                if resume && can_resume(s) {
-                    start(mut s, false, mut cmds)
-                    s.origin = origin
-                }
             }
             CATCH_UP => {
                 keep_up(mut s, held)
@@ -680,7 +667,7 @@ priv fn answer_agents(mut s: Studio, mut cmds: ui.Cmds<Msg>) needs { Audio } {
             CALL_LOOP => {
                 s.loop_a = Audio.agent_number(0)
                 s.loop_b = Audio.agent_number(1)
-                set_loop(mut s, Audio.agent_number(2) > 0.0, mut cmds)
+                set_loop(mut s, Audio.agent_number(2) > 0.0)
                 Audio.agent_done(s.error)
             }
             CALL_PLAY => {
@@ -777,7 +764,13 @@ priv fn on(mut s: Studio, msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Audio } {
                     if s.error == 0 { s.error = 7 }
                     return
                 }
-                if !s.recording && Audio.alive() == 0 {
+                let alive = Audio.alive()
+                if alive == 2 {
+                    stop(mut s)
+                    s.error = 5
+                    return
+                }
+                if !s.recording && alive == 0 {
                     // Headphones came or went. Carry on through the new output.
                     let origin = s.origin
                     stop(mut s)
@@ -799,11 +792,11 @@ priv fn on(mut s: Studio, msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Audio } {
             if i >= s.samples.len() { return }
             let at = s.head
             let lane = s.lanes
-            edit(mut s, 0, i, at, lane, mut cmds)
+            edit(mut s, 0, i, at, lane)
             s.sel = .Some(s.clips.len() - 1)
         }
         .Mute(lane) => {
-            // Muting reaches the running players, so playback does not restart.
+            // Muting updates the running mix, so playback does not restart.
             if s.recording { return }
             s.error = Audio.edit(2, 0, 0.0, lane, 0.0, 0.0)
             refresh(mut s)
@@ -834,10 +827,10 @@ priv fn on(mut s: Studio, msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Audio } {
             s.drag = .None
             if !d.moved || !d.over { return }
             if d.from_bin {
-                edit(mut s, 0, d.i, d.at, d.lane, mut cmds)
+                edit(mut s, 0, d.i, d.at, d.lane)
                 s.sel = .Some(s.clips.len() - 1)
             } else if d.i < s.clips.len() && (s.clips[d.i].start != d.at || s.clips[d.i].lane != d.lane) {
-                edit(mut s, 3, d.i, d.at, d.lane, mut cmds)
+                edit(mut s, 3, d.i, d.at, d.lane)
             }
         }
         .TrimGrab { clip, end, at } => {
@@ -848,7 +841,7 @@ priv fn on(mut s: Studio, msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Audio } {
         .TrimDrop => {
             let .Some(d) = s.trim else { return }
             s.trim = .None
-            if d.moved { crop(mut s, d.i, d.start, d.from, d.length, mut cmds) }
+            if d.moved { crop(mut s, d.i, d.start, d.from, d.length) }
         }
         .Split => {
             if s.recording || s.pending || !can_split(s) { return }
@@ -856,39 +849,39 @@ priv fn on(mut s: Studio, msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Audio } {
             let at = s.head
             // Past the last clip means every clip under the playhead.
             let i = if s.sel is .Some(k) { k } else { s.clips.len() }
-            edit(mut s, 6, i, at, 0, mut cmds)
+            edit(mut s, 6, i, at, 0)
             if s.sel is .Some(_) { s.sel = .Some(s.clips.len() - 1) }
         }
         .Crop => {
             if s.recording || s.pending { return }
             let (.Some(i), .Some(c)) = (s.sel, cropped(s)) else { return }
             s.drag = .None
-            crop(mut s, i, c.start, c.from, c.length, mut cmds)
+            crop(mut s, i, c.start, c.from, c.length)
         }
         .Delete => {
             if s.recording || s.pending { return }
             let .Some(i) = s.sel else { return }
             s.drag = .None
             s.sel = .None
-            edit(mut s, 1, i, 0.0, 0, mut cmds)
+            edit(mut s, 1, i, 0.0, 0)
         }
         .Duplicate => {
             if s.recording || s.pending { return }
             let .Some(i) = s.sel else { return }
             let c = s.clips[i]
-            edit(mut s, 5, i, c.start + c.length, c.lane, mut cmds)
+            edit(mut s, 5, i, c.start + c.length, c.lane)
             s.sel = .Some(s.clips.len() - 1)
         }
         .Undo => {
             if !s.can_undo { return }
             s.drag = .None
             s.sel = .None
-            edit(mut s, 4, 0, 0.0, 0, mut cmds)
+            edit(mut s, 4, 0, 0.0, 0)
         }
         .Nudge(way) => {
             let .Some(i) = s.sel else { return }
             let c = s.clips[i]
-            edit(mut s, 3, i, std.num.max(c.start + way * sixteenths(s, grid_unit(s)), 0.0f64), c.lane, mut cmds)
+            edit(mut s, 3, i, std.num.max(c.start + way * sixteenths(s, grid_unit(s)), 0.0f64), c.lane)
         }
         .LoopGrab { grip, at } => {
             if s.recording || s.pending { return }
@@ -899,21 +892,21 @@ priv fn on(mut s: Studio, msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Audio } {
             let .Some(d) = s.loop_drag else { return }
             s.loop_drag = .None
             // Clicking the region switches it; drawing a new one turns it on.
-            if d.moved { let on = s.loop_on || d.grip is .New; set_loop(mut s, on, mut cmds) }
-            else if !(d.grip is .New) { let on = !s.loop_on; set_loop(mut s, on, mut cmds) }
+            if d.moved { let on = s.loop_on || d.grip is .New; set_loop(mut s, on) }
+            else if !(d.grip is .New) { let on = !s.loop_on; set_loop(mut s, on) }
         }
         .Loop => {
             if s.recording || s.pending { return }
             loop_cancel(mut s)
             if s.loop_b <= s.loop_a { loop_around(mut s) }
             let on = !s.loop_on
-            set_loop(mut s, on, mut cmds)
+            set_loop(mut s, on)
         }
         .LoopSel => {
             if s.recording || s.pending { return }
             loop_cancel(mut s)
             loop_around(mut s)
-            set_loop(mut s, true, mut cmds)
+            set_loop(mut s, true)
         }
         .Tempo(bpm) => set_tempo(mut s, bpm)
         .Beats => {

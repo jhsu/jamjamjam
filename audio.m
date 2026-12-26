@@ -11,18 +11,17 @@
 
 // Main-thread bridge. Track references are stable sample IDs (milliseconds).
 static NSURL *folder;
-static NSMutableArray *tracks, *samples, *players, *files, *history;
+static NSMutableArray *tracks, *samples, *history;
 static AVAudioEngine *engine;
 static double origin, anchor;
 static uint64_t take;
-static BOOL playing, looping, loopOn;
+static BOOL playing, loopOn;
 // `opened` is false when the day could not be read, so nothing may overwrite it.
 static BOOL opened;
 static uint64_t openDay;
 // The status chosen for each day, by index into `statuses()`. Zero follows the date.
 static uint64_t chosenStatus[32];
-// `queued` is how many seconds of playback are scheduled while looping.
-static double loopA, loopB, queued;
+static double loopA, loopB;
 // The day's tempo, and how many beats make a bar.
 static double bpm = 120;
 static uint64_t beats = 4;
@@ -239,6 +238,123 @@ static void remember(BOOL agent) {
     else [agentSteps removeIndex:history.count];
     [history addObject:[tracks copy]];
 }
+// Recorded and imported takes are mono at RATE. Stream short blocks on a
+// serial worker so UI stalls cannot starve playback. No file I/O on the
+// render thread, and no mutable session data on the worker.
+enum { RATE = 44100, CHUNK = 1024, AHEAD = 4, HISTORY = 16 };
+typedef int64_t Frame;
+@interface Voice : NSObject {
+@public
+    AVAudioFile *audio;
+    NSURL *url;
+    Frame start, end, offset, length;
+    BOOL muted;
+}
+@end
+@implementation Voice
+@end
+
+typedef struct { Frame from, a, b; } Span;
+static Frame frameAt(Span span, Frame delta) {
+    Frame t = span.from + delta;
+    return span.b > span.a && t >= span.b ? span.a + (t - span.b) % (span.b - span.a) : t;
+}
+
+@interface Playback : NSObject {
+@public
+    dispatch_queue_t worker;
+    AVAudioPlayerNode *player;
+    AVAudioPCMBuffer *scratch;
+    NSArray<Voice *> *voices;
+    Span next, history[HISTORY];
+    Frame blocks;
+    _Atomic bool failed;
+}
+- (void)enqueue;
+@end
+@implementation Playback
+- (instancetype)init {
+    if ((self = [super init])) {
+        worker = dispatch_queue_create("jam.playback", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
+        player = [AVAudioPlayerNode new];
+        AVAudioFormat *format = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:RATE channels:1];
+        scratch = [[AVAudioPCMBuffer alloc] initWithPCMFormat:format frameCapacity:CHUNK];
+    }
+    return self;
+}
+- (void)enqueue {
+    if (!player || failed) return;
+    @try {
+        AVAudioPCMBuffer *buffer = [[AVAudioPCMBuffer alloc] initWithPCMFormat:scratch.format frameCapacity:CHUNK];
+        buffer.frameLength = CHUNK;
+        float *out = buffer.floatChannelData[0];
+        memset(out, 0, CHUNK * sizeof(float));
+        history[blocks % HISTORY] = next;
+        for (Frame i = 0; i < CHUNK;) {
+            Frame from = frameAt(next, i), count = CHUNK - i;
+            if (next.b > next.a) count = MIN(count, next.b - from);
+            for (Voice *v in voices) {
+                if (v->muted) continue;
+                Frame first = MAX(from, v->start), last = MIN(from + count, v->end);
+                if (first >= last) continue;
+                Frame skip = v->offset + first - v->start;
+                if (v->audio.framePosition != skip) v->audio.framePosition = skip;
+                if (![v->audio readIntoBuffer:scratch frameCount:(AVAudioFrameCount)(last-first) error:nil]
+                    || scratch.frameLength != last-first) { failed = true; return; }
+                float *src = scratch.floatChannelData[0];
+                for (Frame j = 0; j < last-first; j++) out[i + first-from + j] += src[j];
+            }
+            i += count;
+        }
+        next.from = frameAt(next, CHUNK);
+        blocks++;
+        [player scheduleBuffer:buffer completionCallbackType:AVAudioPlayerNodeCompletionDataRendered
+            completionHandler:^(AVAudioPlayerNodeCompletionCallbackType type) {
+                dispatch_async(self->worker, ^{ [self enqueue]; });
+            }];
+    } @catch (NSException *e) { failed = true; }
+}
+@end
+static Playback *playback;
+
+// Reuse open files across edits. Only the worker touches their read cursors.
+static BOOL updateVoices(void) {
+    Playback *p = playback;
+    if (!p) return YES;
+    NSMutableDictionary<NSURL *, Voice *> *files = [NSMutableDictionary new];
+    for (Voice *v in p->voices) files[v->url] = v;
+    NSMutableArray *voices = [NSMutableArray new];
+    for (NSDictionary *t in tracks) {
+        NSURL *url = file(samples[[t[@"sample"] unsignedIntegerValue]][@"id"]);
+        Voice *v = [Voice new], *old = files[url];
+        v->url = url;
+        v->muted = [t[@"mute"] boolValue];
+        if (old) {
+            v->audio = old->audio;
+            v->length = old->length;
+        } else {
+            AVAudioFile *audio = [[AVAudioFile alloc] initForReading:url error:nil];
+            if (!audio || audio.processingFormat.sampleRate != RATE || audio.processingFormat.channelCount != 1) return NO;
+            v->audio = audio;
+            v->length = audio.length;
+            files[url] = v;
+        }
+        double start = [t[@"start"] doubleValue];
+        v->start = llround(start * RATE);
+        v->offset = llround(offsetOf(t) * RATE);
+        v->end = MIN(llround((start + lengthOf(t)) * RATE), v->start + v->length - v->offset);
+        [voices addObject:v];
+    }
+    dispatch_sync(p->worker, ^{ p->voices = voices; });
+    return YES;
+}
+
+static uint64_t saveEdit(void) {
+    BOOL ok = updateVoices();
+    if (!save()) return 1;
+    return ok ? 0 : 5;
+}
+
 // 0 add sample i, 1 remove clip i, 2 toggle mute on `lane`, 3 move clip i, 4 undo, 5 copy clip i,
 // 6 split clip i at `at` (or every clip there, if there is no clip i), 7 crop clip i to `length`
 // seconds of its sample from `offset`.
@@ -247,7 +363,7 @@ uint64_t jam_edit(uint64_t op, uint64_t i, double at, uint64_t lane, double offs
         if (!history.count) return 0;
         tracks = [history.lastObject mutableCopy];
         [history removeLastObject];
-        return save() ? 0 : 1;
+        return saveEdit();
     }
     remember(NO);
     at = MAX(0, at);
@@ -271,36 +387,10 @@ uint64_t jam_edit(uint64_t op, uint64_t i, double at, uint64_t lane, double offs
         for (NSUInteger k=0; k<tracks.count; k++) {
             if (laneOf(tracks[k]) != lane) continue;
             tracks[k] = with(tracks[k], @{@"mute":@(mute)});
-            if (playing && k < players.count) [(AVAudioPlayerNode *)players[k] setVolume:mute ? 0 : 1];
         }
     }
     compact();
-    return save() ? 0 : 1;
-}
-// Put the stretch `from`..`to` of the arrangement on the players, `when` seconds after they start.
-static void schedule(double when, double from, double to) {
-    for (NSUInteger i=0; i<players.count; i++) {
-        AVAudioFile *audio = files[i];
-        double rate = audio.processingFormat.sampleRate;
-        double start = [tracks[i][@"start"] doubleValue];
-        double offset = offsetOf(tracks[i]);
-        double a = MAX(from, start), b = MIN(to, start + lengthOf(tracks[i]));
-        if (b <= a) continue;
-        // Round both ends the same way so back-to-back passes meet exactly.
-        AVAudioFramePosition first = llround((when + a - from)*rate), last = llround((when + b - from)*rate);
-        AVAudioFramePosition skip = MIN(llround((a - start + offset)*rate), audio.length);
-        AVAudioFramePosition count = MIN(last - first, audio.length - skip);
-        if (count <= 0) continue;
-        [(AVAudioPlayerNode *)players[i] scheduleSegment:audio startingFrame:skip frameCount:(AVAudioFrameCount)count
-            atTime:[AVAudioTime timeWithSampleTime:first atRate:rate] completionHandler:nil];
-    }
-}
-// Keep a few seconds of loop passes queued, so the seam never waits on the UI.
-static void queue(double elapsed) {
-    while (looping && queued < elapsed + 5) {
-        schedule(queued, loopA, loopB);
-        queued += loopB - loopA;
-    }
+    return saveEdit();
 }
 
 // --- Inputs ---
@@ -385,7 +475,6 @@ uint64_t jam_input_name(uint64_t i, uint8_t *out, uint64_t cap) {
 
 // --- Recording ---
 
-enum { RATE = 44100, CHUNK = 1024 };
 static AudioQueueRef tape;
 // Set while a take comes from Koala instead of `tape`. The lock covers the take's file.
 static BOOL tapped;
@@ -710,29 +799,57 @@ uint64_t jam_hearing(void) { return !(tape || tapped) || NSProcessInfo.processIn
 
 // --- Transport ---
 
-static double elapsed(void) { return MAX(0, NSProcessInfo.processInfo.systemUptime-anchor); }
 double jam_time(void) {
     if (!playing) return origin;
-    double t = origin + elapsed();
-    if (!looping) return t;
-    queue(elapsed());
-    return t < loopB ? t : loopA + fmod(t - loopA, loopB - loopA);
+    double elapsed = MAX(0, NSProcessInfo.processInfo.systemUptime - anchor);
+    Playback *p = playback;
+    if (!p || tape || tapped) return origin + elapsed;
+    // Report the audible block with its original loop settings, even if
+    // upcoming blocks have already been assigned a different region.
+    Frame frame = llround(elapsed * RATE);
+    __block Frame head;
+    dispatch_sync(p->worker, ^{
+        Frame block = MIN(p->blocks - 1, frame / CHUNK);
+        block = MAX(block, p->blocks - HISTORY);
+        head = frameAt(p->history[block % HISTORY], MAX(0, frame - block * CHUNK));
+    });
+    return (double)head / RATE;
 }
-// The engine stops itself when the output device changes.
-uint64_t jam_alive(void) { return !playing || !engine || engine.isRunning; }
-// 0 start, 1 end, 2 on.
+// A device change can be retried; a failed file read needs user attention.
+uint64_t jam_alive(void) {
+    if (!playing || !engine) return 1;
+    return playback->failed ? 2 : engine.isRunning;
+}
+
+static void updateLoop(void) {
+    Playback *p = playback;
+    if (!p || tape || tapped) return;
+    Frame a = llround(loopA * RATE), b = loopOn ? llround(loopB * RATE) : 0;
+    dispatch_sync(p->worker, ^{
+        p->next.a = a;
+        p->next.b = b;
+        if (b > a && p->next.from >= b) p->next.from = a;
+    });
+}
+
 double jam_loop_info(uint64_t field) { return field == 0 ? loopA : field == 1 ? loopB : loopOn; }
 uint64_t jam_loop(double a, double b, uint64_t on) {
     loopA = MAX(0, a);
     loopB = MAX(loopA, b);
     loopOn = on && loopB > loopA;
+    updateLoop();
     return save() ? 0 : 1;
 }
 static void silence(void) {
-    for (AVAudioPlayerNode *p in players) [p stop];
+    Playback *p = playback;
+    if (p) dispatch_sync(p->worker, ^{
+        AVAudioPlayerNode *node = p->player;
+        p->player = nil; // Ignore completions delivered by stop.
+        [node stop];
+    });
     [engine stop];
     engine = nil;
-    players = files = nil;
+    playback = nil;
 }
 uint64_t jam_stop(void) {
     playing = NO;
@@ -767,30 +884,23 @@ uint64_t jam_start(double at, uint64_t record) {
         if (problem) return problem;
     }
     origin = at;
-    // Takes record straight through; only playback loops.
-    looping = loopOn && !record && at < loopB;
-    players = [NSMutableArray new];
-    files = [NSMutableArray new];
     @try {
-        if (tracks.count) engine = [AVAudioEngine new];
-        for (NSDictionary *t in tracks) {
-            AVAudioFile *audio = [[AVAudioFile alloc] initForReading:file(samples[[t[@"sample"] unsignedIntegerValue]][@"id"]) error:nil];
-            if (!audio) { scrapTape(); silence(); return 5; }
-            AVAudioPlayerNode *p = [AVAudioPlayerNode new];
-            [engine attachNode:p];
-            [engine connect:p to:engine.mainMixerNode format:audio.processingFormat];
-            p.volume = [t[@"mute"] boolValue] ? 0 : 1;
-            [players addObject:p];
-            [files addObject:audio];
+        if (tracks.count) {
+            engine = [AVAudioEngine new];
+            Playback *p = playback = [Playback new];
+            p->next.from = llround(at * RATE);
+            updateLoop();
+            [engine attachNode:p->player];
+            [engine connect:p->player to:engine.mainMixerNode format:p->scratch.format];
+            if (!updateVoices() || ![engine startAndReturnError:nil]) { scrapTape(); silence(); return 5; }
+            dispatch_sync(p->worker, ^{
+                for (int i = 0; i < AHEAD; i++) [p enqueue];
+            });
+            if (p->failed) { scrapTape(); silence(); return 5; }
         }
-        if (engine && ![engine startAndReturnError:nil]) { scrapTape(); silence(); return 5; }
-        schedule(0, at, looping ? loopB : INFINITY);
-        queued = loopB - at;
-        queue(0);
         anchor = NSProcessInfo.processInfo.systemUptime + 0.1;
         if (tape || tapped) goAt = anchor;
-        AVAudioTime *begin = [AVAudioTime timeWithHostTime:[AVAudioTime hostTimeForSeconds:anchor]];
-        for (AVAudioPlayerNode *p in players) [p playAtTime:begin];
+        if (playback) [playback->player playAtTime:[AVAudioTime timeWithHostTime:[AVAudioTime hostTimeForSeconds:anchor]]];
     } @catch (NSException *e) {
         scrapTape(); silence(); return 5;
     }
@@ -830,7 +940,7 @@ static BOOL render(NSArray<NSArray *> *clips, float gain, NSURL *out, float *pea
         for (NSUInteger i=0; i<voices.count; i++) {
             double rate = sources[i].processingFormat.sampleRate;
             double start = [clips[i][1] doubleValue];
-            // Rounded as in `schedule`, so the parts of a split clip meet exactly.
+            // Rounded as in `updateVoices`, so the parts of a split clip meet exactly.
             AVAudioFramePosition first = llround(start*rate), skip = MIN(llround([clips[i][2] doubleValue]*rate), sources[i].length);
             AVAudioFramePosition count = MIN(llround((start + [clips[i][3] doubleValue])*rate) - first, sources[i].length - skip);
             if (count <= 0) continue;
@@ -1213,7 +1323,7 @@ static uint64_t begin(uint64_t busy, uint64_t status, uint64_t sel, double head,
         if (laneMuted(lane, NSNotFound, NO) == mute) { did = say(@{@"done":[NSString stringWithFormat:@"Layer %lu already was.", lane + 1]}); return ANSWERED; }
         earlier = [tracks copy];
         NSUInteger step = history.count;
-        // Reaches the running players, so playback goes on.
+        // Updates the running mix, so playback goes on.
         if (jam_edit(2, 0, 0, lane, 0, 0)) *wrong = @"The day could not be saved.";
         [agentSteps addIndex:step];
         return CATCH_UP;
@@ -1321,7 +1431,7 @@ double jam_agent_number(uint64_t i) { return callNumbers[i]; }
 uint64_t jam_agent_apply(void) {
     if (undoing) [history removeLastObject]; else remember(YES);
     tracks = planned;
-    return save() ? 0 : 1;
+    return saveEdit();
 }
 // Tell the agent how it went, `error` being the interface's own error number.
 void jam_agent_done(uint64_t error) {
