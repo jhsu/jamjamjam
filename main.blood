@@ -53,12 +53,16 @@ priv extern service Audio {
     fn hearing() -> u64 = "jam_hearing"
     fn permission() -> u64 = "jam_permission"
     fn load_font() -> u64 = "jam_load_font"
+    fn library_settings() -> u64 = "jam_library_settings"
     fn reveal() = "jam_reveal"
     fn art_bell() -> u64 = "jam_art_bell"
+    fn remove_art() -> u64 = "jam_remove_art"
     fn art_seen() = "jam_art_seen"
     fn art_rgba(mut out: [u8]) -> u64 = "jam_art_rgba"
     fn watch_drop() = "jam_watch_drop"
-    fn export() = "jam_export"
+    fn master_value(field: u64) -> f64 = "jam_master_value"
+    fn master_set(field: u64, value: f64) -> u64 = "jam_master_set"
+    fn export(video: u64) = "jam_export"
     fn exporting() -> u64 = "jam_exporting"
 }
 
@@ -124,6 +128,7 @@ priv struct Sample {
     from: f64
     length: f64
 }
+@derive(Copy, Eq) priv enum Removal { Art, Sample(u64) }
 /// Which part of the loop region the pointer has hold of.
 @derive(Copy, Eq) priv enum Grip { New, Start, End, Whole }
 @derive(Copy) priv struct LoopDrag {
@@ -192,6 +197,10 @@ priv struct Studio {
     level: f32 = 0.0
     /// 0 not exporting, 1 choosing a file, 2 writing it.
     exporting: u64 = 0
+    waiting_master: bool = false
+    master_menu: bool = false
+    master: Vec<f64> = []
+    export_menu: bool = false
     exported: bool = false
     /// The uploaded day artwork, as its renderer image number (0 for none).
     art_raw: u32 = 0
@@ -201,8 +210,8 @@ priv struct Studio {
     listening: Option<u64> = .None
     /// Whether a ListenTick is on its way.
     listen_tick: bool = false
-    /// The sample to delete, while asking whether to.
-    removing: Option<u64> = .None
+    /// What the removal dialog is asking about.
+    removing: Option<Removal> = .None
     hover: Option<u64> = .None
     drag: Option<Drag> = .None
     trim: Option<Trim> = .None
@@ -239,7 +248,7 @@ priv struct Studio {
     /// Hear a sample by itself, or stop hearing it.
     Listen(u64)
     ListenTick
-    AskRemove(u64)
+    AskRemove(Removal)
     Remove
     Mute(u64)
     MuteSel
@@ -255,7 +264,11 @@ priv struct Studio {
     Agents(bool)
     CopyAgent(u64)
     Folder
-    Export
+    Storage
+    MasterMenu
+    MasterSet(u64, f64)
+    ExportMenu
+    Export(bool)
     Exporting
     Art
     Scrub { t: f64, free: bool }
@@ -603,7 +616,13 @@ priv fn list_days(mut s: Studio) needs { Audio } {
     for d in 1..32u64 { s.chosen.push(Audio.status(d)) }
 }
 
+priv fn read_master(mut s: Studio) needs { Audio } {
+    s.master.clear()
+    for field in 0..14u64 { s.master.push(Audio.master_value(field)) }
+}
+
 priv fn refresh(mut s: Studio) needs { Audio } {
+    read_master(mut s)
     list_days(mut s)
     s.clips.clear()
     s.end = 0.0
@@ -732,12 +751,16 @@ priv fn stop(mut s: Studio) needs { Audio } {
     s.playing = false
     s.recording = false
     s.pending = false
+    s.waiting_master = false
     s.level = 0.0
     s.epoch += 1
 }
 
 priv fn start(mut s: Studio, record: bool, mut cmds: ui.Cmds<Msg>) needs { Audio } {
+    s.waiting_master = false
     if !record && s.end == 0.0 { return }
+    if !record && Audio.master_value(9) == 1.0 { s.waiting_master = true; return }
+    if !record && Audio.master_value(9) == 3.0 { s.error = 19; return }
     hush(mut s)
     if !record { s.head = start_point(s) }
     s.origin = s.head
@@ -892,6 +915,7 @@ priv fn on(mut s: Studio, msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Audio } {
     s.today = Audio.today()
     if msg is .Art {
         Audio.art_seen()
+        if s.removing is .Some(.Art) { s.removing = .None }
         s.art_dirty = true
         return
     }
@@ -906,14 +930,24 @@ priv fn on(mut s: Studio, msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Audio } {
         watch_listening(mut s, mut cmds)
         return
     }
-    if msg is .Agent { answer_agents(mut s, mut cmds); return }
+    if msg is .Agent {
+        answer_agents(mut s, mut cmds)
+        read_master(mut s)
+        if s.waiting_master && s.master[9] != 1.0 { start(mut s, false, mut cmds) }
+        return
+    }
+    if s.waiting_master && !(msg is .Hover(_)) && !(msg is .Tick(_)) {
+        s.waiting_master = false
+        if msg is .Play { return }
+    }
     if !(msg is .Tick(_)) && !(msg is .Hover(_)) { s.agent_did = ""; s.copied = false }
-    if s.error == 1 && !s.playing {
+    if s.error == 1 && !s.playing && !(msg is .Storage) {
         if msg is .Day(day) { select_day(mut s, day) }
         return
     }
     // Typing a file name must not work the app behind the save panel.
     if s.exporting > 0 && !(msg is .Exporting) { return }
+    if s.export_menu && !(msg is .ExportMenu) && !(msg is .Tick(_)) && !(msg is .Hover(_)) { s.export_menu = false }
     if s.exported && !(msg is .Hover(_)) { s.exported = false }
     // Doing anything else accepts the tempo being typed. Escape does not.
     if s.typing is .Some(typed) && !(msg is .Type(_)) && !(msg is .TypeBack) && !(msg is .Tick(_)) && !(msg is .Hover(_)) {
@@ -1008,11 +1042,23 @@ priv fn on(mut s: Studio, msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Audio } {
             if s.error == 0 { s.listening = .Some(i) }
             watch_listening(mut s, mut cmds)
         }
-        .AskRemove(i) => { if busy(s) == 0 && i < s.samples.len() { s.removing = .Some(i) } }
+        .AskRemove(target) => {
+            if busy(s) != 0 { return }
+            if target is .Sample(i) && i >= s.samples.len() { return }
+            if target is .Art && (s.art_dirty || s.art_raw == 0) { return }
+            s.removing = .Some(target)
+        }
         .Remove => {
-            let .Some(i) = s.removing else { return }
+            let .Some(target) = s.removing else { return }
             s.removing = .None
-            if busy(s) == 0 { remove_sample(mut s, i) }
+            if busy(s) != 0 { return }
+            match target {
+                .Sample(i) => remove_sample(mut s, i)
+                .Art => {
+                    s.error = Audio.remove_art()
+                    s.art_dirty = true
+                }
+            }
         }
         .Mute(lane) => {
             // Muting updates the running mix, so playback does not restart.
@@ -1040,7 +1086,7 @@ priv fn on(mut s: Studio, msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Audio } {
             s.drag = .Some(Drag { from_bin: true, i: sample, length: s.samples[sample].length, x, y })
         }
         .Drag(p) => carry(mut s, p)
-        .Cancel => { if s.removing is .Some(_) { s.removing = .None; return }; s.menu = false; s.agent_menu = false; s.chopping = false; s.stretching = false; loop_cancel(mut s); s.drag = .None; s.trim = .None; s.fading = .None; s.sel = .None; if s.scrub { s.scrub = false; s.resume = false } }
+        .Cancel => { if s.removing is .Some(_) { s.removing = .None; return }; s.menu = false; s.export_menu = false; s.agent_menu = false; s.chopping = false; s.stretching = false; loop_cancel(mut s); s.drag = .None; s.trim = .None; s.fading = .None; s.sel = .None; if s.scrub { s.scrub = false; s.resume = false } }
         .Drop => {
             let .Some(d) = s.drag else { return }
             s.drag = .None
@@ -1277,14 +1323,44 @@ priv fn on(mut s: Studio, msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Audio } {
             s.copied = true
         }
         .Folder => Audio.reveal()
-        .Export => {
+        .Storage => {
+            if busy(s) != 0 || s.removing is .Some(_) { return }
+            stop(mut s)
+            if Audio.koala_keep() == 1 { s.error = 11; return }
+            if Audio.library_settings() == 1 {
+                let epoch = s.epoch
+                let day = s.day
+                select_day(mut s, day)
+                s.epoch = epoch
+            }
+        }
+        .MasterMenu => {
+            if busy(s) != 0 { return }
+            s.master_menu = !s.master_menu
+            read_master(mut s)
+        }
+        .MasterSet(field, value) => {
+            if !s.master_menu || busy(s) != 0 { return }
+            s.error = Audio.master_set(field, value)
+            read_master(mut s)
+            s.can_undo = Audio.count(2) > 0
+        }
+        .ExportMenu => {
+            if !s.export_menu && (s.recording || s.pending || !can_export(s)) { return }
+            s.menu = false; s.agent_menu = false; s.choosing = false
+            s.chopping = false; s.stretching = false
+            s.export_menu = !s.export_menu
+        }
+        .Export(video) => {
+            s.export_menu = false
             if s.recording || s.pending || !can_export(s) { return }
             stop(mut s)
             loop_cancel(mut s)
             s.drag = .None
             s.trim = .None
             s.scrub = false
-            Audio.export()
+            s.error = 0
+            Audio.export(if video { 1 } else { 0 })
             s.exporting = 1
             cmds.after(std.time.millis(100), .Exporting)
         }

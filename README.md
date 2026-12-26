@@ -23,6 +23,23 @@ The app icon is drawn by `assets/make-icon.py`, which needs `rsvg-convert`. Run 
 
 Launch the bundle so macOS sees the microphone permission description. Allow microphone access on your first recording. Headphones help keep earlier takes out of the mic.
 
+### Optional Bloodshot script for existing WAVs
+
+The desktop **EXPORT → MP4 VISUALIZER** option needs no additional software. These setup steps apply only to the standalone script.
+
+On macOS, install FFmpeg and run `./scripts/bloodshot setup` in a Bloodshot source checkout.
+The script looks in `~/code/bloodshot`; set `BLOODSHOT_ROOT` for another location.
+
+```sh
+./visualize.sh "$HOME/Documents/jamjamjam 2027-01-02.wav"
+```
+
+This creates a 1080×1080, 30 fps H.264/AAC MP4 beside the WAV. Pass a second path
+to choose another output. Existing movies are preserved. The date comes from
+`YYYY-MM-DD` in the filename or the file's modification date. Use a mono or stereo
+WAV under 100 minutes. The script installs `assets/jamday.blood.in` as
+`src/examples/flagship/jamday.blood` in Bloodshot and stops if a different copy exists.
+
 ### Publish a release
 
 On a Mac with the standard Blood toolchain and GitHub CLI (`gh auth login`), choose a new version, for example:
@@ -85,7 +102,7 @@ To play it from a phone, turn on **Koala Connect** under Settings, General in Ko
 - **Fades:** drag the top-left or top-right corner of a selected clip to set its fade in or fade out. The fade shows as a line over the waveform; drag it back to the edge to clear it. Every clip edge also gets a few milliseconds of fade automatically, and touching pieces of the same clip stay joined without a dip, so cuts do not click.
 - **Auto-chop:** select a clip and click **CHOP** (or press **H**). **BY HITS** splits it at detected transients; **BY BAR**, **BY BEAT**, **BY 8TH** and **BY 16TH** split it on the tempo grid. Slices stay in place, keep the layer's sound settings and are one **⌘Z** step.
 - **Stretch to tempo:** select a clip and click **STRETCH** (or press **T**). **FIT TO LOOP** stretches the whole clip to the loop region and moves it to the loop start; **FIT 1/2/4/8/16 BARS** stretches it to exactly that many bars at the day's tempo; **RESET TO ORIGINAL** returns it to 1.00x. Press **[** or **]** to shrink or stretch by 2% at a time. Stretch is non-destructive and pitch is preserved; the clip shows its factor in the clip panel when it is not 1.00x.
-- **Day art:** drag an image file (or an image from another app) onto the window. It is saved as `art.<ext>` beside the day's takes and shown in the **DAY ART** panel in the sidebar. Drop another image to replace it.
+- **Day art:** drag an image file (or an image from another app) onto the window. It is saved as `art.<ext>` beside the day's takes and shown in the **DAY ART** panel in the sidebar. Drop another image to replace it. Click **× REMOVE** in the panel header and confirm to move the day’s copy to the Trash. Future MP4 exports use the three-jar layout until you add new art.
 - Splitting, cropping, fading and chopping never change the recording. The full take stays in the sidebar.
 - **⌘Z** undoes changes made since you opened the day.
 
@@ -95,6 +112,14 @@ Each layer header has a mute button, a **S** solo button and **-** / **+** volum
 - Pinch on the trackpad, press **⌃ +** / **⌃ -** (or **⌘ +** / **⌘ -**), or hold **⌘** and scroll to zoom. Pinching zooms around your fingers and the keys around the playhead. Sideways scroll pans, and **Fit** shows the whole day.
 
 A clip dropped on a muted layer is muted too.
+
+### Master a day
+
+Click **MASTER → ENABLE** to process the audible mix for timeline playback, WAV and MP4. Days start bypassed. **BYPASS** lets you compare with the original mix, **RESET** restores the defaults, and **⌘Z** undoes each change. Settings are saved with the day. Recordings and individual take previews stay dry.
+
+Use **−** and **+** to adjust the three EQ bands (160 Hz bass shelf, 1.2 kHz mid, 6.5 kHz treble shelf) and compression (0% off to 100% at 4:1). **NORMALIZE** aims for the target loudness, initially −14 LUFS. **GAIN** adjusts the level after normalization. The 4× true-peak limiter always runs when enabled, with a default ceiling of −1.5 dBTP. The ceiling takes priority over loudness.
+
+The panel shows integrated loudness, true peak and maximum gain reduction for the whole song. After an edit, wait for the pink light to turn green before comparing. Mastering supports up to 15 minutes of audible timeline.
 
 ### Tempo
 
@@ -128,17 +153,27 @@ An agent such as Claude Code can help with the day you have open, through a [Mod
 
 Agents can read the day, measure a sample's loudness and hits, import sound files as samples, place, move, crop, split and remove clips, stretch clips to bars or the loop region with pitch preserved, set layer volume and solo, set clip fades, measure the mix's loudness and peaks, master and export a WAV to a path on this Mac, set the tempo, loop and status, and play or stop. Read the day to see each clip's fade in, fade out, layer volume and solo state. They cannot record, delete samples or switch days.
 
-- The footer shows what an agent last did. **⌘Z** undoes its clip edits like your own, one step for each request it makes. Tempo, loop, status and imported samples are not part of undo.
+- Read `master`, `master_status` and `master_meters` with `get_day`. Pass that day to `set_master` with only the settings to change: `enabled`, `normalize`, `bass_db`, `mid_db`, `treble_db`, `compression`, `gain_db`, `target_lufs`, `ceiling_dbtp`. For example, `{"day":1,"enabled":true,"compression":25}` enables January 1’s master and sets 25% compression. Compare the raw measurements with `mastered` in `measure_mix`. By default `export_mix` follows the saved settings. Its optional loudness and ceiling overrides apply to that file only.
+- The footer shows what an agent last did. **⌘Z** undoes its clip and master edits like your own, one step for each request it makes. Tempo, loop, status and imported samples are not part of undo.
 - Agents are turned away while you record, drag something or export, and if you have moved to another day since they last looked. They can undo only their own changes.
 - Agents can bring a day up to 128 clips.
 - jamjamjam has to be open. It answers only programs on this Mac and refuses web pages, but asks for no password, so any program running on this Mac can use it while it is on.
 
 ## Export
 
-Click **EXPORT** beside the day's status, or press **⌘E**, to save the selected day as one WAV file (mono, 44.1 kHz, 24-bit). It contains every unmuted clip as arranged, from 0:00 to the end of the last one. The loop region is ignored. If the layers add up to more than full volume, the whole mix is turned down to avoid distortion.
+Click **EXPORT** beside the day's status, or press **⌘E**, then choose a format:
+
+- **WAV AUDIO** — mono, 44.1 kHz, 24-bit.
+- **MP4 VISUALIZER** — 1080×1080 at 30 fps, H.264 video with AAC audio. The day's artwork pulses above the dancing jars. Without artwork, the jars fill the stage. The app draws and encodes locally using Core Graphics and AVFoundation.
+
+Each export contains the audible mix from 0:00 to the end of the last audible clip, including solo, mute and master settings. The loop region is ignored. With MASTER bypassed, the whole mix is turned down only if needed to avoid clipping.
 
 ## Files
 
-Each day saves mono WAV files, a session.plist, any koala.plist and its `art.<ext>` image under `~/Music/jamjamjam/2027-01-DD/`. Keep these together. Click **FILES** in the Samples panel to open the selected day. Set `JAM_SESSIONS` to an absolute directory to use a separate library for testing, and `JAM_PORT` to let agents connect on another port for that run.
+Click **STORAGE** in the Samples panel or press **⌘,** to see or change the session folder. The default is `~/Music/jamjamjam/`. Select the parent folder containing the dated folders, or create a new one. The app remembers your choice and opens the same date there. **Use Default** switches back.
+
+Switching leaves existing files in place. To relocate a library, quit the app, copy the dated folders to the new location, then reopen the app and select their new parent. Keep each day’s WAVs, `session.plist`, optional `koala.plist` and `art.<ext>` together. **FILES** opens the current day in Finder.
+
+Set `JAM_SESSIONS` to an absolute directory to use a separate library for testing, and `JAM_PORT` to let agents connect on another port for that run.
 
 Run `blood test`, `blood check`, and `blood lint main.blood view.blood jam_tests.blood` for local checks.

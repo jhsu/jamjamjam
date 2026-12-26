@@ -1,0 +1,215 @@
+namespace bloodshot.jamday
+
+priv const BG: ui.Color = ui.Color.srgb(9u8,9u8,15u8,1.0)
+priv const GRID: ui.Color = ui.Color.srgb(33u8,38u8,57u8,1.0)
+priv const WHITE: ui.Color = ui.Color.srgb(242u8,239u8,230u8,1.0)
+priv const PINK: ui.Color = ui.Color.srgb(252u8,137u8,202u8,1.0)
+priv const BLUE: ui.Color = ui.Color.srgb(117u8,164u8,255u8,1.0)
+priv const MINT: ui.Color = ui.Color.srgb(54u8,225u8,175u8,1.0)
+priv const GOLD: ui.Color = ui.Color.srgb(255u8,198u8,91u8,1.0)
+priv const GREY: ui.Color = ui.Color.srgb(162u8,165u8,186u8,1.0)
+
+priv fn block(mut stage:bloodshot.Stage, x:f32,y:f32,w:f32,h:f32,c:ui.Color) {
+    stage.fill_quad_gradient(ui.canvas.Pt {x:x,y:y},ui.canvas.Pt {x:x+w,y:y},ui.canvas.Pt {x:x+w,y:y+h},ui.canvas.Pt {x:x,y:y+h},c,c,c,c,1.0)
+}
+
+priv fn label(mut v:ui.View<bloodshot.PreviewMsg>,mut stage:bloodshot.Stage,id:str,s:str,x:f32,y:f32,size:f32,c:ui.Color) {
+    let w=s.len().to_f32()*size*7.0/11.0+5.0
+    let lh=bloodshot.line_height(size)
+    let g=stage.place_at(mut v,id,x,y,w,lh)
+    let st=v.style(ui.Style {font:ui.Font.sized(size,16u8),color:.Some(c)})
+    v.text_box("t",s,ui.Sizing.Fixed {pt:w},ui.Sizing.Fixed {pt:lh},st)
+    v.end(move g)
+}
+
+pub struct Jam { pub duration: u64, pub date: str, pub levels: Vec<f32>, pub peaks: Vec<f32> }
+
+priv fn jar(mut stage:bloodshot.Stage,n:u64,x:f32,t:f32,a:f32,c:ui.Color) {
+    let wave = std.f32.sin(t*5.29+n.to_f32()*2.095)
+    let lift = (a*a*32.0+6.0+wave*6.0).to_u64().to_f32()
+    let y = 336.0-lift
+    let dx = wave*5.0
+    let dark = bloodshot.mix_color(BG,c,0.27)
+    let light = bloodshot.mix_color(c,WHITE,0.55)
+    let w = 84.0-lift*0.65
+    block(mut stage,x-w*0.5,341.0,w,4.0,dark)
+    let art = [
+        "..WWWWWWWWWWWWWWWW..",
+        ".WccWWccWWccWWccWWcW",
+        ".WddccddccddccddccdW",
+        ".WccWWccWWccWWccWWcW",
+        "..WWWWWWWWWWWWWWWW..",
+        "...WbbbbbbbbbbbbW...",
+        "..WbWWbbbbbbbbbbbW..",
+        ".WbWbbbbbcccbbbbbbW.",
+        "WbWbccccccccccccccbW",
+        "WbcccllcccccccccccdW",
+        "WblcccccccccccccccdW",
+        "WblcccccccccccccccdW",
+        "WbccccccccccccccccdW",
+        "WbccccccccccccccccdW",
+        "WbccccccccccccccccdW",
+        "WbccccccccccccccccdW",
+        "WblcccccccccccccccdW",
+        "WbcccccccccccccccddW",
+        ".WddddddddddddddddW.",
+        "..WWWWWWWWWWWWWWWW.."
+    ]
+    for j in 0..20 {
+        let row = art[j]
+        let i:u64 = 0
+        while i<20 {
+            let k = row.byte(i)
+            let start = i
+            while i<20 && row.byte(i)==k { i+=1 }
+            if k!=46u8 {
+                let col = match k { 87u8=>WHITE, 99u8=>c, 100u8=>dark, 108u8=>light, _=>BG }
+                block(mut stage,x+dx-50.0+start.to_f32()*5.0,y-115.0+j.to_f32()*5.0,(i-start).to_f32()*5.0,5.0,col)
+            }
+        }
+    }
+    for side in 0..2 {
+        let dir:f32 = if side==0 {-1.0} else {1.0}
+        let ex=x+dx+dir*20.0
+        let blink = (t*30.0).to_u64()%91 >= 87-n
+        block(mut stage,ex-5.0,y-60.0,10.0,if blink {4.0} else {14.0},BG)
+        if !blink { block(mut stage,ex-4.0,y-59.0,4.0,4.0,WHITE) }
+        block(mut stage,ex-6.0+dir*6.0,y-42.0,12.0,4.0,light)
+        let leg=x+dir*22.0
+        let step=std.num.max(0.0,dir*wave*10.0)
+        block(mut stage,leg-3.0,y-15.0,6.0,15.0-step,WHITE)
+        block(mut stage,leg-9.0+dir*5.0,y-step-4.0,18.0,8.0,WHITE)
+        let arm=x+dx+dir*54.0
+        block(mut stage,arm-5.0,y-49.0,10.0,5.0,WHITE)
+        let up = dir*wave+a>0.3
+        block(mut stage,arm+dir*8.0-5.0,y-(if up {59.0} else {45.0}),10.0,12.0,WHITE)
+    }
+    let mouth=5.0+(a*3.0).to_u64().to_f32()*4.0
+    block(mut stage,x+dx-8.0,y-48.0,16.0,mouth,BG)
+    if mouth<=9.0 {block(mut stage,x+dx-11.0,y-51.0,4.0,6.0,BG);block(mut stage,x+dx+7.0,y-51.0,4.0,6.0,BG)}
+    if mouth>9.0 {block(mut stage,x+dx-4.0,y-51.0+mouth,8.0,3.0,PINK)}
+}
+
+priv fn two(i:u64)->str { if i<10 {"0$i"} else {"$i"} }
+
+priv fn stamp(ns:u64)->str {
+    let cs=ns/10000000
+    "${two(cs/6000)}:${two(cs/100%60)}.${two(cs%100)}"
+}
+
+impl bloodshot.Painter for Jam {
+    fn draw(r:Jam,sample:bloodshot.Sample,mut stage:bloodshot.Stage,mut v:ui.View<bloodshot.PreviewMsg>) {
+        let t=sample.t_ns.to_f32()*0.000000001
+        let f=std.num.min((sample.t_ns*30+500000000)/1000000000,r.levels.len()/3-1)
+        let p=sample.t_ns.to_f32()/r.duration.to_f32()
+        let colors=[BLUE,PINK,MINT]
+        let st=v.style(ui.Style {bg:.Some(BG)})
+        v.stack("root",ui.Box {style:st,w:ui.Sizing.Fill,h:ui.Sizing.Fill}) {mut v =>
+            for i in 0..21 {
+                block(mut stage,30.0+i.to_f32()*24.0,88.0,1.0,313.0,GRID)
+            }
+            for i in 0..14 {
+                block(mut stage,30.0,88.0+i.to_f32()*24.0,480.0,1.0,GRID)
+            }
+            for i in 0..5 {
+                let h=6.0+((i*3+1)%5).to_f32()*4.0+10.0*r.levels[f*3+i%3]
+                block(mut stage,30.0+i.to_f32()*6.0,45.0-h*0.5,4.0,h,MINT)
+            }
+            label(mut v,mut stage,"name","jamjamjam",71.0,23.0,33.0,WHITE)
+            label(mut v,mut stage,"date",r.date,329.0,35.0,16.5,WHITE)
+            for i in 0..80 {
+                let n=i/27
+                let a=r.levels[(std.num.max(f,i%10)-i%10)*3+n]
+                let h=3.0+(a*(6.0+4.5*std.f32.sin(i.to_f32()*0.51+t*4.0))).to_u64().to_f32()*4.0
+                block(mut stage,31.0+i.to_f32()*6.0,400.0-h,4.0,h,colors[n])
+            }
+            for i in 0..16 {
+                let q=i.to_f32()
+                let x=46.0+q*29.5+7.0*std.f32.sin(t*2.0+q)
+                let y=115.0+((i*47)%53).to_f32()+9.0*std.f32.sin(t*3.0+q*1.5)
+                let col=if i%4==0 {GOLD} else {colors[i%3]}
+                if i%3==1 {
+                    block(mut stage,x,y,10.0,7.0,col)
+                    block(mut stage,x+7.0,y-15.0,3.0,16.0,col)
+                    block(mut stage,x+10.0,y-15.0,7.0,5.0,col)
+                } else {
+                    let s=3.0+3.0*std.f32.sin(q+t*4.0)+r.levels[f*3+i%3]*4.0
+                    block(mut stage,x-s,y-1.5,2.0*s+1.0,3.0,col)
+                    block(mut stage,x-1.5,y-s,3.0,2.0*s+1.0,col)
+                }
+            }
+            for i in 0..3 { jar(mut stage,i,114.0+i.to_f32()*156.0,t,r.levels[f*3+i],colors[i]) }
+            block(mut stage,30.0,421.0,480.0,44.0,GRID)
+            for i in 0..120 {
+                let h=1.0+17.0*r.peaks[i]
+                block(mut stage,31.0+i.to_f32()*4.0,443.0-h,2.5,h*2.0,if i.to_f32()<p*120.0 {MINT} else {BLUE})
+            }
+            block(mut stage,29.0+p*480.0,416.0,2.0,54.0,WHITE)
+            block(mut stage,25.0+p*480.0,416.0,10.0,5.0,WHITE)
+            for i in 0..4 {block(mut stage,31.0+i.to_f32()*4.0,486.0+i.to_f32()*2.0,4.0,16.0-i.to_f32()*4.0,MINT)}
+            label(mut v,mut stage,"playing","PLAY",58.0,483.0,16.5,MINT)
+            label(mut v,mut stage,"time",stamp(sample.t_ns),307.0,483.0,16.5,WHITE)
+            label(mut v,mut stage,"total","/ ${stamp(r.duration)}",405.0,483.0,16.5,GREY)
+        }
+    }
+}
+
+priv fn scene()->bloodshot.Scene<Jam> needs {std.sys.Env,std.sys.Fs,bloodshot.TextHost} fails {bloodshot.Error} {
+    let wav=std.sys.Env.var("JAM_WAV") ?? ""
+    let font=std.sys.Env.var("JAM_FONT") ?? ""
+    let date=std.sys.Env.var("JAM_DATE") ?? ""
+    let _ = bloodshot.register_font_file(font,16u8)
+    let b=bloodshot.read_wav(wav)?
+    let count=b.samples.len()/2
+    let rate=b.sample_rate.to_u64()
+    let duration=count*1000000000/rate
+    if count==0 || duration>=6000000000000 {
+        fail bloodshot.err(bloodshot.ErrorKind.Audio,"Expected a nonempty WAV under 100 minutes.")
+    }
+    let peaks:Vec<f32> =[]
+    for j in 0..120 {
+        let hi:f32=0.0
+        for i in j*count/120..(j+1)*count/120 {hi=std.num.max(hi,std.num.max(std.f32.abs(b.samples[2*i]),std.f32.abs(b.samples[2*i+1])))}
+        peaks.push(std.f32.sqrt(std.num.min(1.0,hi*1.9)))
+    }
+    let levels:Vec<f32> =[]
+    let lo:Vec<f32> =[0.0,0.0]
+    let mid:Vec<f32> =[0.0,0.0]
+    let scale=44100.0/rate.to_f32()
+    let env:Vec<f32> =[0.0,0.0,0.0]
+    for f in 0..((count*30+rate-1)/rate) {
+        let power:Vec<f32> =[0.0,0.0,0.0]
+        for i in f*rate/30..std.num.min(count,(f+1)*rate/30) {
+            for ch in 0..2 {
+                let s=b.samples[i*2+ch]
+                lo[ch]+=std.num.min(1.0,0.025*scale)*(s-lo[ch])
+                mid[ch]+=std.num.min(1.0,0.32*scale)*(s-mid[ch])
+                power[0]+=lo[ch]*lo[ch]
+                power[1]+=(mid[ch]-lo[ch])*(mid[ch]-lo[ch])
+                power[2]+=(s-mid[ch])*(s-mid[ch])
+            }
+        }
+        for k in 0..3 {
+            let gain:f32=if k==0 {0.53} else if k==1 {0.85} else {1.8}
+            let a=std.num.min(1.0,std.f32.sqrt(power[k]*0.5*scale)*gain)
+            env[k]=std.num.max(env[k]*0.88,env[k]*0.53+a*0.47)
+            levels.push(env[k])
+        }
+    }
+    let seq=bloodshot.Seq.new()
+    let _=seq.beat("Jam")
+    seq.seek(duration)
+    bloodshot.Scene<Jam> {
+        title:"jamjamjam",duration_ns:duration,tl:seq.compile_timeline()?
+        spec:bloodshot.CanvasSpec {width_px:bloodshot.EvenPx(1080u32),fps:bloodshot.Fps(30u32),..bloodshot.CanvasSpec.hd1080p60()}
+        rig:Jam {duration:duration,date:move date,levels:move levels,peaks:move peaks}
+        fonts:[bloodshot.FontSpec {slot:16u8,spec:move font}]
+        audio:[bloodshot.AudioClip.single(wav)]
+    }
+}
+
+pub fn main()->u8 {
+    provide {bloodshot.FilmHost} {
+        try {bloodshot.run_cli(scene()?)} catch {e=>{std.sys.Stdio.eprintln(e.detail);1u8}}
+    }
+}

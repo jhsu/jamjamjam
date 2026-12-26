@@ -10,6 +10,10 @@
 #import <fcntl.h>
 #import <os/lock.h>
 #import <stdatomic.h>
+#import "master.h"
+
+static NSDictionary *master;
+static void prepareMaster(BOOL sameClips);
 
 // Main-thread bridge. Track references are stable sample IDs (milliseconds).
 static NSURL *folder;
@@ -50,7 +54,7 @@ static uint64_t statusIn(NSDictionary *data) {
 }
 static BOOL save(void) {
     if (!opened) return NO;
-    return [@{@"tracks": tracks, @"samples": samples, @"status": statuses()[chosenStatus[openDay]],
+    return [@{@"master": master ?: masterDefaults(), @"tracks": tracks, @"samples": samples, @"status": statuses()[chosenStatus[openDay]],
         @"bpm": @(bpm), @"beats": @(beats), @"art": artName ?: @"",
         @"loop": @{@"start":@(loopA), @"end":@(loopB), @"on":@(loopOn)}}
         writeToURL:[folder URLByAppendingPathComponent:manifest] atomically:YES];
@@ -125,11 +129,86 @@ static BOOL continuesToAny(NSArray *list, NSUInteger i) {
     for (NSUInteger k=0; k<list.count; k++) if (k != i && continues(list[i], list[k])) return YES;
     return NO;
 }
-static NSURL *dayURL(uint64_t day) {
-    NSString *path = [NSString stringWithFormat:@"~/Music/jamjamjam/2027-01-%02llu", day];
-    NSString *root = NSProcessInfo.processInfo.environment[@"JAM_SESSIONS"];
-    if (root.length) path = [root stringByAppendingPathComponent:path.lastPathComponent];
-    return [NSURL fileURLWithPath:path.stringByExpandingTildeInPath isDirectory:YES];
+// All session assets share one parent. JAM_SESSIONS isolates test runs from preferences.
+static NSString *const libraryKey = @"SessionLibraryPath";
+static NSString *defaultLibrary(void) { return [@"~/Music/jamjamjam" stringByExpandingTildeInPath]; }
+static NSString *libraryPath(void) {
+    NSString *override = NSProcessInfo.processInfo.environment[@"JAM_SESSIONS"];
+    if (override.length) return override;
+    return [NSUserDefaults.standardUserDefaults stringForKey:libraryKey] ?: defaultLibrary();
+}
+static NSURL *libraryDay(NSString *root, uint64_t day) {
+    NSString *name = [NSString stringWithFormat:@"2027-01-%02llu", day];
+    return [[NSURL fileURLWithPath:root isDirectory:YES] URLByAppendingPathComponent:name isDirectory:YES];
+}
+static NSURL *dayURL(uint64_t day) { return libraryDay(libraryPath(), day); }
+
+// Validate before replacing the preference. Never create a missing custom root:
+// it may be on a disconnected drive.
+static BOOL prepareLibrary(NSString *root, uint64_t day) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSURL *dir = libraryDay(root, day);
+    BOOL createRoot = [root isEqual:defaultLibrary()] || NSProcessInfo.processInfo.environment[@"JAM_SESSIONS"].length;
+    if (createRoot && ![fm createDirectoryAtURL:dir.URLByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil]) return NO;
+    BOOL directory = NO;
+    if (![fm fileExistsAtPath:root isDirectory:&directory] || !directory || ![fm isReadableFileAtPath:root]) return NO;
+    if (![fm fileExistsAtPath:dir.path] && ![fm createDirectoryAtURL:dir withIntermediateDirectories:NO attributes:nil error:nil]) return NO;
+    return [fm fileExistsAtPath:dir.path isDirectory:&directory] && directory &&
+        [fm isReadableFileAtPath:dir.path] && [fm isWritableFileAtPath:dir.path];
+}
+
+static BOOL selectLibrary(NSString *path) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    if (!path.isAbsolutePath || NSProcessInfo.processInfo.environment[@"JAM_SESSIONS"].length ||
+        [fm fileExistsAtPath:[path stringByAppendingPathComponent:manifest]] || !prepareLibrary(path, openDay)) return NO;
+    NSURL *session = [libraryDay(path, openDay) URLByAppendingPathComponent:manifest];
+    if ([fm fileExistsAtPath:session.path] && ![NSDictionary dictionaryWithContentsOfURL:session]) return NO;
+    if ([path isEqual:defaultLibrary()]) [NSUserDefaults.standardUserDefaults removeObjectForKey:libraryKey];
+    else [NSUserDefaults.standardUserDefaults setObject:path forKey:libraryKey];
+    return YES;
+}
+
+uint64_t jam_library_settings(void) {
+    NSString *current = libraryPath();
+    NSAlert *settings = [NSAlert new];
+    settings.messageText = @"Session folder";
+    if (NSProcessInfo.processInfo.environment[@"JAM_SESSIONS"].length) {
+        settings.informativeText = [NSString stringWithFormat:@"%@\n\nJAM_SESSIONS sets the folder for this run. Launch without it to change your saved folder.", current];
+        [settings runModal];
+        return 0;
+    }
+    settings.informativeText = [NSString stringWithFormat:@"%@\n\nChoose the parent folder for all days, including recordings, arrangements, artwork and Koala songs. Switching folders leaves existing files in place.", current];
+    [settings addButtonWithTitle:@"Choose Folder…"];
+    [settings addButtonWithTitle:@"Cancel"];
+    if (![current isEqual:defaultLibrary()]) [settings addButtonWithTitle:@"Use Default"];
+    NSModalResponse action = [settings runModal];
+    NSString *path = nil;
+    if (action == NSAlertFirstButtonReturn) {
+        NSOpenPanel *panel = [NSOpenPanel openPanel];
+        panel.canChooseDirectories = YES;
+        panel.canChooseFiles = NO;
+        panel.canCreateDirectories = YES;
+        panel.allowsMultipleSelection = NO;
+        panel.prompt = @"Use Folder";
+        panel.message = @"Choose the folder that contains the dated session folders, or create a new one.";
+        panel.directoryURL = [NSURL fileURLWithPath:current isDirectory:YES];
+        if ([panel runModal] != NSModalResponseOK) return 0;
+        path = panel.URL.path;
+    } else if (action == NSAlertThirdButtonReturn) {
+        path = defaultLibrary();
+    } else return 0;
+
+    if (opened && [path isEqual:current]) return 0;
+    if (!selectLibrary(path)) {
+        BOOL insideDay = [NSFileManager.defaultManager fileExistsAtPath:[path stringByAppendingPathComponent:manifest]];
+        NSAlert *error = [NSAlert new];
+        error.messageText = @"Cannot use this session folder";
+        error.informativeText = insideDay ? @"Select the parent of this day’s folder." :
+            @"Check that you can read and write the folder and that the current day’s session is readable.";
+        [error runModal];
+        return 0;
+    }
+    return 1;
 }
 uint64_t jam_days(void) {
     uint64_t mask = 0;
@@ -161,10 +240,11 @@ uint64_t jam_open(uint64_t day) {
     opened = NO;
     openDay = day;
     folder = dayURL(day);
-    if (![NSFileManager.defaultManager createDirectoryAtURL:folder withIntermediateDirectories:YES attributes:nil error:nil]) return 1;
+    if (!prepareLibrary(libraryPath(), day)) return 1;
     NSURL *url = [folder URLByAppendingPathComponent:manifest];
     NSDictionary *data = [NSDictionary dictionaryWithContentsOfURL:url];
     if (!data && [NSFileManager.defaultManager fileExistsAtPath:url.path]) return 1;
+    master = masterPatch(masterDefaults(), data[@"master"], NULL) ?: masterDefaults();
     tracks = [data[@"tracks"] mutableCopy] ?: [NSMutableArray new];
     samples = [data[@"samples"] mutableCopy] ?: [NSMutableArray new];
     // Sessions saved before samples could be removed numbered them by their place.
@@ -188,6 +268,7 @@ uint64_t jam_open(uint64_t day) {
     for (NSUInteger i=0; i<tracks.count; i++)
         if (!tracks[i][@"id"]) tracks[i] = with(tracks[i], @{@"id":@(nextClip++)});
     opened = YES;
+    prepareMaster(NO);
     loadSong();
     return 0;
 }
@@ -279,6 +360,21 @@ static BOOL storeArtData(NSData *data, NSString *ext) {
         [NSFileManager.defaultManager removeItemAtURL:[folder URLByAppendingPathComponent:old] error:nil];
     }
     return YES;
+}
+// Commit the empty cover first. Only trash image copies named by storeArtData.
+uint64_t jam_remove_art(void) {
+    if (!opened || !folder) return 1;
+    if (!artName) return 0;
+    NSString *old = artName;
+    artName = nil;
+    if (!save()) { artName = old; return 1; }
+    if (![old.stringByDeletingPathExtension isEqual:@"art"]) return 18;
+    NSURL *copy = [folder URLByAppendingPathComponent:old];
+    NSFileManager *files = NSFileManager.defaultManager;
+    if (![files fileExistsAtPath:copy.path]) return 0;
+    if (![[files attributesOfItemAtPath:copy.path error:nil].fileType isEqual:NSFileTypeRegular] ||
+        !isImageURL(copy) || ![files trashItemAtURL:copy resultingItemURL:nil error:nil]) return 18;
+    return 0;
 }
 static BOOL adoptArtFile(NSURL *src) {
     NSData *data = [NSData dataWithContentsOfURL:src];
@@ -447,10 +543,13 @@ static void addClip(uint64_t sample, double at, NSUInteger lane) {
         @"gain":@(laneGain(lane, NSNotFound, 0.0)), @"solo":@(laneSolo(lane, NSNotFound, NO))}];
 }
 // Note the arrangement as it is, to come back to.
-static void remember(BOOL agent) {
+static void rememberState(BOOL agent, NSDictionary *settings) {
     if (agent) [agentSteps addIndex:history.count];
     else [agentSteps removeIndex:history.count];
-    [history addObject:[tracks copy]];
+    [history addObject:@{@"tracks":[tracks copy], @"master":settings}];
+}
+static void remember(BOOL agent) {
+    rememberState(agent,master);
 }
 // Recorded and imported takes are mono at RATE. Stream short blocks on a
 // serial worker so UI stalls cannot starve playback. No file I/O on the
@@ -505,6 +604,8 @@ static Frame frameAt(Span span, Frame delta) {
     AVAudioPlayerNode *player;
     AVAudioPCMBuffer *scratch;
     NSArray<Voice *> *voices;
+    NSData *masterAudio, *previousAudio;
+    BOOL transitioning;
     Span next, history[HISTORY];
     Frame blocks;
     _Atomic bool failed;
@@ -532,11 +633,29 @@ static Frame frameAt(Span span, Frame delta) {
         for (Frame i = 0; i < CHUNK;) {
             Frame from = frameAt(next, i), count = CHUNK - i;
             if (next.b > next.a) count = MIN(count, next.b - from);
-            for (Voice *v in voices) {
+            // Read the live mix only if one side of this transition needs it.
+            if (!masterAudio || (transitioning && !previousAudio)) for (Voice *v in voices) {
                 if (readVoice(v, scratch, from, count, out + i) < 0) { failed = true; return; }
+            }
+            // Crossfade edits and bypass over one block, including across a loop boundary.
+            if (masterAudio || transitioning) {
+                const float *before = previousAudio.bytes, *after = masterAudio.bytes;
+                Frame oldEnd = previousAudio.length/sizeof(float), newEnd = masterAudio.length/sizeof(float);
+                for (Frame j=0; j<count; j++) {
+                    Frame pos = from+j;
+                    float raw = out[i+j];
+                    float value = after ? (pos < newEnd ? after[pos] : 0) : raw;
+                    if (transitioning) {
+                        float old = before ? (pos < oldEnd ? before[pos] : 0) : raw;
+                        value = old + (value-old)*(float)(i+j+1)/CHUNK;
+                    }
+                    out[i+j] = value;
+                }
             }
             i += count;
         }
+        previousAudio = nil;
+        transitioning = NO;
         next.from = frameAt(next, CHUNK);
         blocks++;
         [player scheduleBuffer:buffer completionCallbackType:AVAudioPlayerNodeCompletionDataRendered
@@ -547,6 +666,108 @@ static Frame frameAt(Span span, Frame delta) {
 }
 @end
 static Playback *playback;
+static NSArray *clipPlan(void);
+static Frame planFrames(NSArray<NSDictionary *> *plan);
+static BOOL addPlanToBuffer(NSArray<NSDictionary *> *plan, float *dst, Frame total);
+static BOOL writeWavSamples(NSURL *to, const float *x, Frame n);
+
+// Only immutable buffers cross from the analysis queue to the playback worker.
+// Each edit invalidates queued work, including a render from a different library.
+// The app already wakes on this pipe for main-thread updates from workers.
+static int bell[2] = {-1, -1};
+static NSData *preview;
+static NSDictionary *masterMeters;
+static atomic_ullong renderVersion;
+static int masterState; // 0 bypass/empty, 1 preparing, 2 ready, 3 failed
+
+static NSData *renderMaster(NSArray *plan, NSDictionary *settings, NSDictionary **meters) {
+    Frame count = planFrames(plan);
+    if (count <= 0 || count > 15*60*RATE) return nil;
+    float *data = calloc(count, sizeof(float));
+    if (!data) return nil;
+    if (!addPlanToBuffer(plan,data,count) || !(*meters = processMaster(data,count,settings))) {
+        free(data);
+        return nil;
+    }
+    return [NSData dataWithBytesNoCopy:data length:count*sizeof(float) freeWhenDone:YES];
+}
+
+static void publishPreview(NSData *data) {
+    preview = data;
+    Playback *p = playback;
+    if (p) dispatch_sync(p->worker, ^{
+        if (p->masterAudio == data) return;
+        if (!p->transitioning) p->previousAudio = p->masterAudio;
+        p->masterAudio = data;
+        p->transitioning = p->previousAudio != data;
+    });
+}
+
+static void prepareMaster(BOOL sameClips) {
+    uint64_t version = ++renderVersion;
+    masterMeters = nil;
+    masterState = 0;
+    BOOL enabled = [master[@"enabled"] boolValue];
+    if (!sameClips || !enabled) publishPreview(nil);
+    if (!enabled) return;
+    NSArray *plan = clipPlan();
+    if (!plan.count) return;
+    masterState = 1;
+    NSDictionary *settings = master;
+    static dispatch_queue_t queue;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ queue = dispatch_queue_create("jam.master", DISPATCH_QUEUE_SERIAL); });
+    dispatch_async(queue, ^{
+        if (version != renderVersion) return;
+        @autoreleasepool {
+            NSDictionary *meters = nil;
+            NSData *data = renderMaster(plan,settings,&meters);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (version != renderVersion) return;
+                publishPreview(data);
+                masterMeters = meters;
+                masterState = data ? 2 : 3;
+                if (bell[1] >= 0) write(bell[1], "!", 1);
+            });
+        }
+    });
+}
+
+double jam_master_value(uint64_t field) {
+    if (field < MasterFields) return [master[MasterKeys[field]] doubleValue];
+    switch (field) {
+        case MasterFields: return masterState;
+        case MasterFields+1: return [masterMeters[@"lufs_integrated"] doubleValue];
+        case MasterFields+2: return [masterMeters[@"true_peak_dbtp"] doubleValue];
+        case MasterFields+3: return [masterMeters[@"compression_reduction_db"] doubleValue];
+        case MasterFields+4: return [masterMeters[@"limiter_reduction_db"] doubleValue];
+        default: return 0;
+    }
+}
+
+static uint64_t changeMaster(NSDictionary *settings, BOOL agent) {
+    if (!settings || !opened) return 1;
+    if ([settings isEqual:master]) return 0;
+    NSDictionary *old = master;
+    master = settings;
+    if (!save()) { master = old; return 1; }
+    rememberState(agent,old);
+    prepareMaster(YES);
+    return 0;
+}
+
+uint64_t jam_master_set(uint64_t field, double value) {
+    if (field == MasterFields) return changeMaster(masterDefaults(),NO);
+    if (field >= MasterFields) return 1;
+    NSNumber *v = field < MasterBass ? (value ? @YES : @NO) : @(value);
+    return changeMaster(masterPatch(master,@{MasterKeys[field]:v},NULL),NO);
+}
+
+static BOOL writeMaster(NSArray *plan, NSDictionary *settings, NSURL *url) {
+    NSDictionary *meters = nil;
+    NSData *result = renderMaster(plan,settings,&meters);
+    return result && writeWavSamples(url,result.bytes,result.length/sizeof(float));
+}
 
 // Reuse open files across edits. Only the worker touches their read cursors.
 // --- Time-stretched sample cache ---
@@ -680,6 +901,7 @@ static BOOL updateVoices(void) {
 }
 
 static uint64_t saveEdit(void) {
+    prepareMaster(NO);
     BOOL ok = updateVoices();
     if (!save()) return 1;
     return ok ? 0 : 5;
@@ -691,7 +913,8 @@ static uint64_t saveEdit(void) {
 uint64_t jam_edit(uint64_t op, uint64_t i, double at, uint64_t lane, double offset, double length) {
     if (op == 4) {
         if (!history.count) return 0;
-        tracks = [history.lastObject mutableCopy];
+        master = history.lastObject[@"master"];
+        tracks = [history.lastObject[@"tracks"] mutableCopy];
         [history removeLastObject];
         return saveEdit();
     }
@@ -858,16 +1081,20 @@ uint64_t jam_remove_sample(uint64_t i) {
     NSMutableArray *steps = [NSMutableArray new];
     NSMutableArray<NSNumber *> *byAgent = [NSMutableArray new];
     NSArray *after = tracks;
+    NSDictionary *afterMaster = master;
     for (NSUInteger k=history.count; k-- > 0;) {
-        NSArray *step = without(history[k], i);
-        if ([step isEqual:after]) continue;
-        [steps insertObject:step atIndex:0];
+        NSArray *step = without(history[k][@"tracks"], i);
+        NSDictionary *priorMaster = history[k][@"master"];
+        if ([step isEqual:after] && [priorMaster isEqual:afterMaster]) continue;
+        [steps insertObject:@{@"tracks":step, @"master":priorMaster} atIndex:0];
+        afterMaster = priorMaster;
         [byAgent insertObject:@([agentSteps containsIndex:k]) atIndex:0];
         after = step;
     }
     history = steps;
     agentSteps = [NSMutableIndexSet new];
     for (NSUInteger k=0; k<steps.count; k++) if (byAgent[k].boolValue) [agentSteps addIndex:k];
+    prepareMaster(NO);
     BOOL ok = updateVoices();
     NSFileManager *files = NSFileManager.defaultManager;
     if ([files fileExistsAtPath:wav.path] && ![files trashItemAtURL:wav resultingItemURL:nil error:nil]) return 16;
@@ -1382,6 +1609,7 @@ uint64_t jam_start(double at, uint64_t record) {
         if (tracks.count) {
             engine = [AVAudioEngine new];
             Playback *p = playback = [Playback new];
+            p->masterAudio = preview;
             p->next.from = llround(at * RATE);
             updateLoop();
             [engine attachNode:p->player];
@@ -1471,7 +1699,8 @@ static BOOL render(NSArray<NSDictionary *> *clips, float gain, NSURL *out, float
         return NO;
     }
 }
-static BOOL mixdown(NSArray<NSDictionary *> *clips, NSURL *to) {
+extern BOOL writeVisualizer(NSURL *wav, NSURL *movie, NSUInteger day, NSURL *art);
+static BOOL mixdown(NSArray<NSDictionary *> *clips, NSURL *to, NSUInteger videoDay, NSURL *art, NSDictionary *settings) {
     // Written beside the destination first, so a failure leaves any older file alone.
     NSURL *temp = [NSFileManager.defaultManager URLForDirectory:NSItemReplacementDirectory inDomain:NSUserDomainMask appropriateForURL:to create:YES error:nil];
     if (!temp) return NO;
@@ -1480,7 +1709,13 @@ static BOOL mixdown(NSArray<NSDictionary *> *clips, NSURL *to) {
     BOOL ok = NO;
     @autoreleasepool {
         // Layers can add up to more than a file can hold. Turn the whole mix down if so.
-        ok = render(clips, 1, nil, &peak) && render(clips, peak > 0.999f ? 0.999f/peak : 1, part, &same);
+        ok = [settings[@"enabled"] boolValue] ? writeMaster(clips,settings,part) :
+            render(clips, 1, nil, &peak) && render(clips, peak > 0.999f ? 0.999f/peak : 1, part, &same);
+    }
+    if (ok && videoDay) {
+        NSURL *movie = [temp URLByAppendingPathComponent:@"visualizer.mp4"];
+        ok = writeVisualizer(part, movie, videoDay, art);
+        part = movie;
     }
     ok = ok && rename(part.fileSystemRepresentation, to.fileSystemRepresentation) == 0;
     [NSFileManager.defaultManager removeItemAtURL:temp error:nil];
@@ -1505,20 +1740,23 @@ static NSArray *clipPlan(void) {
 static atomic_ullong exporting;
 uint64_t jam_exporting(void) { return exporting; }
 // Ask where to save the day, then mix its unmuted clips there in the background.
-void jam_export(void) {
+void jam_export(uint64_t video) {
     if (exporting == 1 || exporting == 2) return;
     NSArray *clips = clipPlan();
     if (!clips.count) { exporting = 0; return; }
     exporting = 1;
     NSSavePanel *panel = [NSSavePanel savePanel];
-    panel.nameFieldStringValue = [NSString stringWithFormat:@"jamjamjam 2027-01-%02llu.wav", openDay];
-    panel.allowedContentTypes = @[UTTypeWAV];
+    NSUInteger day = openDay;
+    NSDictionary *settings = master;
+    NSURL *art = video && artName ? [folder URLByAppendingPathComponent:artName] : nil;
+    panel.nameFieldStringValue = [NSString stringWithFormat:@"jamjamjam 2027-01-%02lu.%@", day, video ? @"mp4" : @"wav"];
+    panel.allowedContentTypes = @[video ? UTTypeMPEG4Movie : UTTypeWAV];
     panel.canCreateDirectories = YES;
     void (^chosen)(NSModalResponse) = ^(NSModalResponse answer) {
         if (answer != NSModalResponseOK) { exporting = 0; return; }
         NSURL *to = panel.URL;
         exporting = 2;
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ exporting = mixdown(clips, to) ? 3 : 4; });
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ exporting = mixdown(clips, to, video ? day : 0, art, settings) ? 3 : 4; });
     };
     if (NSApp.mainWindow) [panel beginSheetModalForWindow:NSApp.mainWindow completionHandler:chosen];
     else [panel beginWithCompletionHandler:chosen];
@@ -1558,7 +1796,6 @@ static const NSUInteger MOST_CLIPS = 128;
 @end
 
 static NSMutableArray<AgentCall *> *calls;
-static int bell[2] = {-1, -1};
 static AgentCall *call;
 // What `call` would change the clips to, what they were, and how to say it.
 static NSMutableArray *planned;
@@ -1619,6 +1856,8 @@ static NSDictionary *dayFacts(uint64_t status, uint64_t sel, double head, BOOL r
         @"tempo":@{@"bpm":@(bpm), @"beats_per_bar":@(beats)}, @"end":moment(end),
         @"transport":@{@"state":recording ? @"recording" : playing ? @"playing" : @"stopped", @"playhead":moment(head)},
         @"loop":@{@"on":@(loopOn), @"start":moment(loopA), @"end":moment(loopB)},
+        @"master":master, @"master_status":@[@"bypassed_or_empty",@"preparing",@"ready",@"failed"][masterState],
+        @"master_meters":masterMeters ?: NSNull.null,
         @"selected_clip":sel < tracks.count ? tracks[sel][@"id"] : NSNull.null, @"layers":layers, @"samples":bin, @"art":artName ?: NSNull.null};
 }
 
@@ -1900,7 +2139,16 @@ static uint64_t begin(uint64_t busy, uint64_t status, uint64_t sel, double head,
     if (busy == 3) *wrong = @"The user is exporting the day. Try again when that is done.";
     if (*wrong) return 0;
 
+    if ([name isEqual:@"set_master"]) {
+        if (args.count < 2) { *wrong = @"Give at least one master setting."; return 0; }
+        NSDictionary *next = masterPatch(master,args,wrong);
+        if (!next) return 0;
+        if (changeMaster(next, YES)) { *wrong = @"Could not save the master settings."; return 0; }
+        did = [master[@"enabled"] boolValue] ? @"Updated the day’s master." : @"Master bypassed.";
+        return CATCH_UP;
+    }
     if ([name isEqual:@"measure_mix"] || [name isEqual:@"export_mix"]) {
+        call->options = master;
         call->plan = clipPlan();
         if (!call->plan.count) { *wrong = @"There is nothing audible in the arrangement yet."; return 0; }
         if ([name isEqual:@"measure_mix"]) { did = @""; return ANSWERED; }
@@ -1912,6 +2160,7 @@ static uint64_t begin(uint64_t busy, uint64_t status, uint64_t sel, double head,
         }
         NSMutableDictionary *opts = [NSMutableDictionary new];
         opts[@"path"] = full;
+        opts[@"master"] = master;
         double value = 0;
         if (args[@"target_lufs"]) {
             if ([args[@"target_lufs"] isKindOfClass:NSNumber.class] && !number(args[@"target_lufs"], &value) && isfinite(value) && value >= -50 && value <= 0) opts[@"target_lufs"] = @(value);
@@ -1935,9 +2184,9 @@ static uint64_t begin(uint64_t busy, uint64_t status, uint64_t sel, double head,
     if ([name isEqual:@"set_clip_fade"]) return plan(^{ return clipFade(args); }, wrong);
     if ([name isEqual:@"stretch_clip"]) return plan(^{ return stretchClip(args); }, wrong);
     if ([name isEqual:@"undo"]) {
-        if (!history.count || ![agentSteps containsIndex:history.count - 1]) { *wrong = @"The last change to the clips was not made by an agent, so it is the user's to undo."; return 0; }
+        if (!history.count || ![agentSteps containsIndex:history.count - 1]) { *wrong = @"The last clip or master change was not made by an agent, so it is the user's to undo."; return 0; }
         earlier = [tracks copy];
-        planned = [history.lastObject mutableCopy];
+        planned = [history.lastObject[@"tracks"] mutableCopy];
         undoing = YES;
         did = @"Undid the last agent change.";
         return REARRANGE;
@@ -1988,6 +2237,8 @@ static uint64_t begin(uint64_t busy, uint64_t status, uint64_t sel, double head,
         return LOOP;
     }
     if ([name isEqual:@"play"]) {
+        if (masterState == 1) { *wrong = @"Master preview is preparing. Try play again when ready."; return 0; }
+        if (masterState == 3) { *wrong = @"Master failed. Check the samples and 15 minute limit or bypass it."; return 0; }
         if (!tracks.count) { *wrong = @"There is nothing to play yet."; return 0; }
         double at = head;
         NSString *bad = args[@"at"] ? position(args[@"at"], &at) : nil;
@@ -2058,7 +2309,7 @@ uint64_t jam_agent_next(uint64_t busy, uint64_t status, uint64_t sel, double hea
 }
 double jam_agent_number(uint64_t i) { return callNumbers[i]; }
 uint64_t jam_agent_apply(void) {
-    if (undoing) [history removeLastObject]; else remember(YES);
+    if (undoing) { master = history.lastObject[@"master"]; [history removeLastObject]; } else remember(YES);
     tracks = planned;
     return saveEdit();
 }
@@ -2070,6 +2321,7 @@ void jam_agent_done(uint64_t error) {
         return;
     }
     NSMutableDictionary *facts = [@{@"done":did} mutableCopy];
+    if ([call->name isEqual:@"set_master"] || undoing) facts[@"master"] = master;
     if (earlier) {
         NSMutableDictionary *was = [NSMutableDictionary new];
         for (NSDictionary *t in earlier) was[t[@"id"]] = t;
@@ -2272,7 +2524,7 @@ static BOOL addPlanToBuffer(NSArray<NSDictionary *> *plan, float *dst, Frame tot
 }
 // Integrated loudness (ITU-R BS.1770-4) for a mono signal at RATE, with -70 LUFS absolute
 // and -10 LU relative gating.
-static double integratedLufs(const float *x, Frame n) {
+double integratedLufs(const float *x, Frame n) {
     if (n <= 0) return -120.0;
     double K = tan(M_PI * 1681.974450955533 / RATE), G = 3.999843853973347, Q = 0.7071752369554196;
     double Vh = pow(10.0, G / 20.0), Vb = pow(Vh, 0.4996667741545416);
@@ -2396,7 +2648,7 @@ static BOOL writeWavAtomically(NSString *path, const float *x, Frame n) {
     [NSFileManager.defaultManager removeItemAtURL:temp error:nil];
     return ok;
 }
-static NSString *measureReply(NSArray<NSDictionary *> *plan, NSString **wrong) {
+static NSString *measureReply(NSArray<NSDictionary *> *plan, NSDictionary *settings, NSString **wrong) {
     Frame total = planFrames(plan);
     if (total <= 0) { *wrong = @"There is nothing audible to measure."; return nil; }
     if (total > 20 * 60 * RATE) { *wrong = @"The mix is longer than 20 minutes, too long to measure here."; return nil; }
@@ -2405,6 +2657,13 @@ static NSString *measureReply(NSArray<NSDictionary *> *plan, NSString **wrong) {
     if (!addPlanToBuffer(plan, buf, total)) { free(buf); *wrong = @"A sample in the mix could not be read."; return nil; }
     double peak, rms, lufs;
     analyzeBuffer(buf, total, &peak, &rms, &lufs);
+    double rawTruePeak = truePeak(buf,total);
+    NSDictionary *processed = nil;
+    if ([settings[@"enabled"] boolValue]) {
+        if (total > 15*60*RATE || !(processed = processMaster(buf,total,settings))) {
+            free(buf); *wrong = @"Cannot master this mix. Check memory and the 15 minute limit."; return nil;
+        }
+    }
     free(buf);
     NSMutableArray<NSNumber *> *nums = [NSMutableArray new];
     for (NSDictionary *p in plan) {
@@ -2425,7 +2684,7 @@ static NSString *measureReply(NSArray<NSDictionary *> *plan, NSString **wrong) {
         [layers addObject:@{@"layer":ln, @"peak_db":@(tidy(lp)), @"rms_db":@(tidy(lr)), @"lufs_integrated":@(tidy(ll))}];
     }
     return say(@{@"duration_seconds":@(tidy((double)total / RATE)), @"peak_db":@(tidy(peak)), @"rms_db":@(tidy(rms)),
-        @"lufs_integrated":@(tidy(lufs)), @"silent":peak <= -119.999 ? @YES : @NO, @"layers":layers});
+        @"lufs_integrated":@(tidy(lufs)), @"true_peak_dbtp":@(rawTruePeak), @"master":settings, @"mastered":processed ?: NSNull.null, @"silent":peak <= -119.999 ? @YES : @NO, @"layers":layers});
 }
 static NSString *exportReply(NSArray<NSDictionary *> *plan, NSDictionary *options, NSString **wrong) {
     Frame total = planFrames(plan);
@@ -2434,6 +2693,26 @@ static NSString *exportReply(NSArray<NSDictionary *> *plan, NSDictionary *option
     float *buf = calloc((size_t)total, sizeof(float));
     if (!buf) { *wrong = @"Not enough memory to master the mix."; return nil; }
     if (!addPlanToBuffer(plan, buf, total)) { free(buf); *wrong = @"A sample in the mix could not be read."; return nil; }
+    // Export overrides are applied to a private copy, never a second processing pass.
+    if ([options[@"master"][@"enabled"] boolValue]) {
+        NSMutableDictionary *settings = [options[@"master"] mutableCopy];
+        if (options[@"target_lufs"]) {
+            settings[@"target_lufs"] = options[@"target_lufs"];
+            settings[@"normalize"] = @YES;
+        }
+        if (options[@"ceiling_db"]) settings[@"ceiling_dbtp"] = options[@"ceiling_db"];
+        NSDictionary *meters = processMaster(buf,total,settings);
+        if (!meters || !writeWavAtomically(options[@"path"],buf,total)) {
+            free(buf); *wrong = @"The mastered WAV could not be rendered or saved."; return nil;
+        }
+        double peak, rms;
+        analyzeBuffer(buf,total,&peak,&rms,NULL);
+        free(buf);
+        return say(with(meters,@{@"exported":options[@"path"], @"duration_seconds":@(tidy((double)total/RATE)),
+            @"sample_rate":@(RATE), @"bit_depth":@24, @"channels":@1, @"peak_db":@(tidy(peak)),
+            @"rms_db":@(tidy(rms)), @"master":settings, @"ceiling_db":settings[@"ceiling_dbtp"],
+            @"target_lufs":[settings[@"normalize"] boolValue] ? settings[@"target_lufs"] : NSNull.null}));
+    }
     double rawPeak, rawRms, rawLufs;
     analyzeBuffer(buf, total, &rawPeak, &rawRms, &rawLufs);
     BOOL hasTarget = options[@"target_lufs"] != nil;
@@ -2502,7 +2781,7 @@ NSString *jam_tool(NSString *name, NSDictionary *args, BOOL *failed) {
     }
     if (( [name isEqual:@"measure_mix"] || [name isEqual:@"export_mix"] ) && !mine->failed) {
         NSString *wrong = nil;
-        NSString *out = [name isEqual:@"measure_mix"] ? measureReply(mine->plan, &wrong) : exportReply(mine->plan, mine->options, &wrong);
+        NSString *out = [name isEqual:@"measure_mix"] ? measureReply(mine->plan, mine->options, &wrong) : exportReply(mine->plan, mine->options, &wrong);
         *failed = out == nil;
         return out ?: (wrong ?: @"That could not be done.");
     }
@@ -2516,7 +2795,7 @@ NSString *jam_tool_guide(void) {
         "A sample is a recording. A clip plays part or all of one, at a place on a layer. The app labels samples TAKE 01, TAKE 02 and so on, and layers LAYER 1, LAYER 2; use the same words with the user. "
         "Positions on the timeline are seconds (\"4.5\") or bar:beat (\"3:1\" is the first beat of bar 3, \"3:2.5\" is halfway through its second beat). Prefer bar:beat when working to the tempo. "
         "Edits never alter recordings. Each edit to clips is one step the user can undo with Command-Z. "
-        "You can stretch clips to the tempo with stretch_clip, balance the mix with set_layer_gain, set_layer_solo and set_clip_fade, inspect it with measure_mix, and render it to a WAV on this Mac with export_mix (optionally loudness-normalized to a LUFS target with a peak ceiling). "
+        "You can stretch clips to the tempo with stretch_clip, balance the mix with set_layer_gain, set_layer_solo and set_clip_fade, read master settings in get_day, update them with set_master, compare raw and mastered levels with measure_mix, and render it to a WAV on this Mac with export_mix (optionally loudness-normalized to a LUFS target with a peak ceiling). "
         "You cannot record, delete samples or change the open day; ask the user to do that in the app.";
 }
 static NSDictionary *tool(NSString *name, NSString *title, NSString *about, NSDictionary *fields, NSArray *needed, BOOL reads, BOOL destroys) {
@@ -2564,9 +2843,10 @@ NSArray *jam_tools(void) {
                 @{@"clip":whole(@"The clip's number."), @"fade_in":@{@"type":@"number", @"description":@"Seconds at the clip's start."}, @"fade_out":@{@"type":@"number", @"description":@"Seconds at the clip's end."}}, @[@"clip"], NO, NO),
             tool(@"stretch_clip", @"Stretch a clip to tempo", @"Time-stretch a clip without changing its pitch. Give `bars` to fit its whole content to a number of bars at the current tempo, `stretch` as a factor (0.0625 to 16; 1 is original, smaller shrinks, larger stretches), or `loop`: true to fit to the loop region and move its start there. One undo step.",
                 @{@"clip":whole(@"The clip's number."), @"bars":whole(@"Bars to fit, 1 to 64."), @"stretch":@{@"type":@"number", @"description":@"Time factor 0.0625 to 16; 1 is unchanged."}, @"loop":@{@"type":@"boolean", @"description":@"Fit to the current loop region."}}, @[@"clip"], NO, NO),
-            tool(@"measure_mix", @"Measure the mix", @"Measure the audible arrangement before mastering: integrated loudness in LUFS (BS.1770), sample peak and RMS in dBFS, silence, and each layer's peak, RMS and loudness. Read get_day first. Read-only.",
+            tool(@"set_master", @"Set the day’s master", @"Update only supplied fields. Set enabled=true to hear processing in playback and WAV/MP4 exports; false bypasses without resetting. Bass/mid/treble in dB, compression 0–100%, normalize to target_lufs, gain_db trims after normalization, ceiling_dbtp controls the true-peak limiter. One undo step. Use measure_mix to verify.", masterSchema(), @[], NO, NO),
+            tool(@"measure_mix", @"Measure the mix", @"Compare the raw mix (top level) with mastered output (mastered, when enabled): integrated loudness in LUFS (BS.1770), sample peak and RMS in dBFS, silence, and each layer's peak, RMS and loudness. Read get_day first. Read-only.",
                 @{}, @[], YES, NO),
-            tool(@"export_mix", @"Master and export a WAV", @"Render the audible arrangement to a 24-bit 44.1 kHz mono WAV at a full path. Without target_lufs it matches the app's raw export (turns down only if clipping). With target_lufs it normalizes integrated loudness and limits sample peaks to ceiling_db (default -1 dBFS). Not an undo step.",
+            tool(@"export_mix", @"Master and export a WAV", @"Render the audible arrangement to a 24-bit 44.1 kHz mono WAV at a full path. Matches the app's saved master or raw mix when bypassed. Optional target_lufs and ceiling_db override this export only; ceiling is true peak with the master enabled, sample peak otherwise. Not an undo step.",
                 @{@"path":@{@"type":@"string", @"description":@"Full path of the .wav file to write."}, @"target_lufs":@{@"type":@"number", @"description":@"Loudness target from -50 to 0 LUFS, e.g. -14. Leave out for a raw export."}, @"ceiling_db":@{@"type":@"number", @"description":@"Sample-peak ceiling from -24 to 0 dBFS. Defaults to -1 when target_lufs is given."}}, @[@"path"], NO, NO),
             tool(@"set_tempo", @"Set the tempo", @"Set the day's tempo or bar length. This moves the grid, not the clips, and does not stretch sound. Not an undo step.",
                 @{@"bpm":@{@"type":@"number", @"description":@"20 to 300."}, @"beats_per_bar":whole(@"2 to 7.")}, @[], NO, NO),
@@ -2576,7 +2856,7 @@ NSArray *jam_tools(void) {
                 @{@"status":@{@"type":@"string", @"enum":@[@"automatic", @"upcoming", @"current", @"in-progress", @"done", @"past-due"]}}, @[@"status"], NO, NO),
             tool(@"play", @"Play", @"Play the day out loud for the user, from the playhead or a given place.", @{@"at":place(@"Where to start.")}, @[], NO, NO),
             tool(@"stop", @"Stop", @"Stop playback where it is. This never stops a recording.", @{}, @[], NO, NO),
-            tool(@"undo", @"Undo an agent change", @"Undo the last change to the clips, if an agent made it. The user's own changes are left for them to undo.", @{}, @[], NO, NO)];
+            tool(@"undo", @"Undo an agent change", @"Undo the last clip or master change, if an agent made it. The user's own changes are left for them to undo.", @{}, @[], NO, NO)];
     });
     return all;
 }

@@ -137,10 +137,17 @@ priv fn corners(mut c: ui.canvas.Ctx, w: f32, h: f32, ink: ui.Color) {
 
 /// A framed box under a solid title bar.
 @inline
-priv fn panel(mut v: ui.View<Msg>, id: str, title: str, w: f32, h: ui.Sizing, pad: f32, body: |mut ui.View<Msg>| -> ()) {
+priv fn panel(mut v: ui.View<Msg>, id: str, title: str, w: f32, h: ui.Sizing, pad: f32, action: Option<Msg>, body: |mut ui.View<Msg>| -> ()) {
     let frame = v.open_col(id, ui.Box { w: .Fixed(w), h, pad: ui.Insets.all(1.0), style: framed(mut v, BG, LINE) })
     v.row("title", ui.Box { h: .Fixed(15.0), align: .Center, pad: ui.Insets.xy(4.0, 0.0), style: surface(mut v, PAPER) }) { mut v =>
         text(mut v, "t", title, BG)
+        if action is .Some(msg) {
+            v.space()
+            v.row("remove", ui.Box { w: .Hug, h: .Fill, align: .Center, pad: ui.Insets.xy(4.0, 0.0), style: v.style(ui.Style { hover_bg: .Some(rgb(PINK)) }) }) { mut v =>
+                v.on_click(msg)
+                text(mut v, "label", "× REMOVE", BG)
+            }
+        }
     }
     let inner = v.open_col("body", ui.Box { h: if h is .Fill { .Fill } else { .Hug }, gap: 8.0, pad: ui.Insets.all(pad) })
     body(mut v)
@@ -230,7 +237,7 @@ priv fn meter(mut v: ui.View<Msg>, id: str, w: f32, h: f32, level: f32, color: u
 // --- Sidebar ---
 
 priv fn calendar(s: Studio, mut v: ui.View<Msg>) {
-    panel(mut v, "month", "JANUARY 2027", SIDE - 36.0, .Hug, 0.0) { mut v =>
+    panel(mut v, "month", "JANUARY 2027", SIDE - 36.0, .Hug, 0.0, .None) { mut v =>
         v.col("days", ui.Box { gap: 2.0 }) { mut v =>
             v.row("week", ui.Box { h: .Fixed(24.0), align: .Center, gap: 2.0 }) { mut v =>
                 for name in WEEK {
@@ -265,7 +272,8 @@ priv fn calendar(s: Studio, mut v: ui.View<Msg>) {
 priv const ART_W: f32 = SIDE - 44.0
 priv fn art_panel(s: Studio, mut v: ui.View<Msg>) {
     let side = ART_W
-    panel(mut v, "art", "DAY ART", SIDE - 36.0, .Fixed(side + 21.0), 2.0) { mut v =>
+    let action: Option<Msg> = if s.art_raw != 0 && !s.art_dirty && busy(s) == 0 { .Some(.AskRemove(.Art)) } else { .None }
+    panel(mut v, "art", "DAY ART", SIDE - 36.0, .Fixed(side + 21.0), 2.0, action) { mut v =>
         if s.art_raw != 0 && !s.art_dirty {
             v.image("cover", ui.Size { w: side, h: side }, ui.ImageId { raw: s.art_raw })
         } else {
@@ -289,10 +297,11 @@ priv fn sidebar(s: Studio, mut v: ui.View<Msg>, g: Grid) {
         }
         calendar(s, mut v)
         art_panel(s, mut v)
-        panel(mut v, "library", "SAMPLES", SIDE - 36.0, .Fill, 5.0) { mut v =>
+        panel(mut v, "library", "SAMPLES", SIDE - 36.0, .Fill, 5.0, .None) { mut v =>
             v.row("top", ui.Box { h: .Fixed(22.0), align: .Center }) { mut v =>
-                text(mut v, "hint", if s.samples.len() == 0 { "TAKES LAND HERE" } else { "DRAG TO TIMELINE" }, DIM)
+                text(mut v, "hint", if s.samples.len() == 0 { "NO TAKES" } else { "DRAG TAKE" }, DIM)
                 v.space()
+                bracket(mut v, "storage", 68.0, "STORAGE", .Storage, busy(s) == 0)
                 bracket(mut v, "folder", 52.0, "FILES", .Folder, true)
             }
             v.scroll("samples", ui.Box { h: .Fill, gap: 4.0 }) { mut v =>
@@ -314,7 +323,7 @@ priv fn sidebar(s: Studio, mut v: ui.View<Msg>, g: Grid) {
                             text(mut v, "len", clock(s.samples[i].length), DIM)
                         }
                         bracket(mut v, "add", 26.0, "+", .Add(i), true)
-                        bracket(mut v, "remove", 26.0, "×", .AskRemove(i), !s.recording && !s.pending)
+                        bracket(mut v, "remove", 26.0, "×", .AskRemove(.Sample(i)), !s.recording && !s.pending)
                     }
                 }
             }
@@ -759,7 +768,7 @@ priv fn deck_of(vw: f32) -> Deck {
 priv fn transport(s: Studio, mut v: ui.View<Msg>, d: Deck) {
     let w = d.xport - 14.0
     let playing = s.playing && !s.recording
-    panel(mut v, "xport", "XPORT", d.xport, .Fixed(DECK - 14.0), 6.0) { mut v =>
+    panel(mut v, "xport", "XPORT", d.xport, .Fixed(DECK - 14.0), 6.0, .None) { mut v =>
         v.row("readout", ui.Box { h: .Fixed(24.0), align: .Center, gap: 8.0 }) { mut v =>
             v.row("time", ui.Box { w: .Fixed(120.0), h: .Fixed(24.0), align: .Center, justify: .Center, style: surface(mut v, if s.recording { RED } else { PAPER }) }) { mut v =>
                 big(mut v, "clock", clock(s.head), BG)
@@ -788,7 +797,7 @@ priv fn input_deck(s: Studio, mut v: ui.View<Msg>, d: Deck) {
     let gone = full.ends_with(" (not connected)")
     let level = std.num.clamp(std.f32.sqrt(s.level), 0.0f32, 1.0f32)
     let hot = s.level > 0.98
-    panel(mut v, "input", "INPUT", d.input, .Fixed(DECK - 14.0), 6.0) { mut v =>
+    panel(mut v, "input", "INPUT", d.input, .Fixed(DECK - 14.0), 6.0, .None) { mut v =>
         let st = v.style(ui.Style { bg: .Some(rgb(if s.menu { TILE } else { BG })), hover_bg: .Some(rgb(if s.recording { BG } else { TILE })) })
         v.stack("choose", ui.Box { w: .Fixed(w), h: .Fixed(22.0), style: st }) { mut v =>
             if !s.recording { v.on_click(.Menu) }
@@ -815,7 +824,7 @@ priv fn input_deck(s: Studio, mut v: ui.View<Msg>, d: Deck) {
 }
 
 priv fn mode_deck(s: Studio, mut v: ui.View<Msg>, d: Deck) {
-    panel(mut v, "mode", "MODE", d.mode, .Fixed(DECK - 14.0), 6.0) { mut v =>
+    panel(mut v, "mode", "MODE", d.mode, .Fixed(DECK - 14.0), 6.0, .None) { mut v =>
         switch(mut v, "snap", "SNAP", .Snap, s.snap, d.tight)
         switch(mut v, "loop", "LOOP", .Loop, s.loop_on, d.tight)
         v.row("length", ui.Box { h: .Fixed(15.0), align: .Center, gap: 6.0 }) { mut v =>
@@ -830,7 +839,7 @@ priv fn mode_deck(s: Studio, mut v: ui.View<Msg>, d: Deck) {
 priv fn view_deck(s: Studio, mut v: ui.View<Msg>, d: Deck) {
     let mid = zoom_point(s)
     let w = d.view - 14.0
-    panel(mut v, "view", "VIEW", d.view, .Fixed(DECK - 14.0), 6.0) { mut v =>
+    panel(mut v, "view", "VIEW", d.view, .Fixed(DECK - 14.0), 6.0, .None) { mut v =>
         v.row("zoom", ui.Box { h: .Fixed(22.0), align: .Center }) { mut v =>
             bracket(mut v, "out", 26.0, "-", .Zoom { by: 1.5, at: mid }, s.span < MAX_SPAN)
             v.space()
@@ -847,7 +856,7 @@ priv fn view_deck(s: Studio, mut v: ui.View<Msg>, d: Deck) {
 priv fn clip_deck(s: Studio, mut v: ui.View<Msg>, d: Deck) {
     let any = s.sel is .Some(_) && !s.recording
     let w = d.clip - 14.0
-    panel(mut v, "clips", "CLIP", d.clip, .Fixed(DECK - 14.0), 6.0) { mut v =>
+    panel(mut v, "clips", "CLIP", d.clip, .Fixed(DECK - 14.0), 6.0, .None) { mut v =>
         v.row("which", ui.Box { h: .Fixed(15.0), align: .Center, gap: 6.0 }) { mut v =>
             if s.sel is .Some(i) && i < s.clips.len() {
                 let c = s.clips[i]
@@ -894,7 +903,7 @@ priv fn menu(mut v: ui.View<Msg>, x: f32, y: f32, w: f32, title: str, close: Msg
         v.rect("outside", ui.Box { h: .Fill })
         v.on_click(close)
         v.row("place", at(x, y)) { mut v =>
-            panel(mut v, "list", title, w, .Hug, 0.0) { mut v =>
+            panel(mut v, "list", title, w, .Hug, 0.0, .None) { mut v =>
                 v.col("rows", ui.Box {}) { mut v =>
                     for i in 0..choices.len() {
                         let c = choices[i]
@@ -965,6 +974,76 @@ priv fn stretch_menu(s: Studio, mut v: ui.View<Msg>) {
     menu(mut v, v.width() - GUTTER - STRETCH_W, HEAD + 44.0, STRETCH_W, title, .StretchMenu, choices)
 }
 
+// Field indices match MasterKeys in master.h. Readouts are whole-song measurements.
+priv fn signed_level(x: f64) -> str {
+    if x < 0.0 { "-${tempo_text(-x)}" } else { tempo_text(x) }
+}
+
+priv fn master_row(s: Studio, mut v: ui.View<Msg>, field: u64, label: str, unit: str, lo: f64, hi: f64, step: f64, color: u32) {
+    let x = s.master[field]
+    let active = field != 7 || s.master[1] > 0.0
+    v.row("field$field", ui.Box { h: .Fixed(26.0), align: .Center, gap: 8.0 }) { mut v =>
+        v.row("name", ui.Box { w: .Fixed(100.0) }) { mut v => text(mut v, "label", label, if active { PAPER } else { DIM }) }
+        meter(mut v, "meter", 98.0, 9.0, ((x-lo)/(hi-lo)).to_f32(), if active { color } else { FAINT })
+        v.space()
+        bracket(mut v, "down", 25.0, "-", .MasterSet(field, std.num.max(lo, x-step)), active && x > lo)
+        v.row("readout", ui.Box { w: .Fixed(86.0), justify: .Center }) { mut v =>
+            text(mut v, "value", "${signed_level(x)} $unit", if active { color } else { DIM })
+        }
+        bracket(mut v, "up", 25.0, "+", .MasterSet(field, std.num.min(hi, x+step)), active && x < hi)
+    }
+}
+
+priv fn master_panel(s: Studio, mut v: ui.View<Msg>) {
+    let w = 426.0f32
+    let enabled = s.master[0] > 0.0
+    let auto = s.master[1] > 0.0
+    v.stack("masterPanel", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true }) }) { mut v =>
+        v.rect("outside", ui.Box { h: .Fill })
+        v.on_click(.MasterMenu)
+        v.row("place", at(v.width()-GUTTER-w, 44.0)) { mut v =>
+            panel(mut v, "box", "MASTER / JANUARY ${s.day}", w, .Hug, 12.0, .None) { mut v =>
+                v.row("toggles", ui.Box { h: .Fixed(26.0), align: .Center }) { mut v =>
+                    bracket(mut v, "enable", 100.0, if enabled { "BYPASS" } else { "ENABLE" }, .MasterSet(0, if enabled { 0.0 } else { 1.0 }), true)
+                    v.space()
+                    switch(mut v, "auto", "NORMALIZE", .MasterSet(1, if auto { 0.0 } else { 1.0 }), auto, false)
+                    v.space()
+                    bracket(mut v, "reset", 64.0, "RESET", .MasterSet(9, 0.0), true)
+                }
+                master_row(s, mut v, 2, "BASS", "dB", -12.0, 12.0, 0.5, BLUE)
+                master_row(s, mut v, 3, "MID", "dB", -12.0, 12.0, 0.5, BLUE)
+                master_row(s, mut v, 4, "TREBLE", "dB", -12.0, 12.0, 0.5, BLUE)
+                master_row(s, mut v, 5, "COMPRESSION", "%", 0.0, 100.0, 5.0, PINK)
+                master_row(s, mut v, 7, "TARGET", "LUFS", -30.0, -8.0, 0.5, GREEN)
+                master_row(s, mut v, 6, "GAIN", "dB", -24.0, 24.0, 0.5, GREEN)
+                master_row(s, mut v, 8, "CEILING", "dBTP", -12.0, 0.0, 0.1, GREEN)
+                v.col("output", ui.Box { h: .Fixed(54.0), justify: .Center, pad: ui.Insets.xy(9.0, 0.0), gap: 6.0, style: surface(mut v, TILE) }) { mut v =>
+                    if s.master[9] == 2.0 {
+                        text(mut v, "levels", "OUTPUT   ${signed_level(s.master[10])} LUFS     ${signed_level(s.master[11])} dBTP", GREEN)
+                        text(mut v, "reduction", "MAX REDUCTION   COMP ${signed_level(s.master[12])} dB   LIMIT ${signed_level(s.master[13])} dB", DIM)
+                    } else {
+                        let status = if !enabled { "BYPASSED / ORIGINAL MIX" } else if s.master[9] == 1.0 { "ANALYZING MIX…" } else if s.master[9] == 3.0 { "FAILED / CHECK FILES AND 15 MIN LIMIT" } else { "NO AUDIBLE CLIPS" }
+                        text(mut v, "state", status, if s.master[9] == 3.0 { RED } else { DIM })
+                    }
+                }
+                v.row("actions", ui.Box { h: .Fixed(24.0), align: .Center, gap: 10.0 }) { mut v =>
+                    bracket(mut v, "play", 80.0, if s.playing { "PAUSE" } else { "PLAY" }, .Play, s.playing || can_export(s))
+                    text(mut v, "hint", "PLAYBACK + WAV + MP4", DIM)
+                    v.space()
+                    bracket(mut v, "done", 64.0, "DONE", .MasterMenu, true)
+                }
+            }
+        }
+    }
+}
+priv fn export_menu(mut v: ui.View<Msg>) {
+    let choices: Vec<Choice> = [
+        Choice { icon: EXPORT_ART, color: BLUE, label: "WAV AUDIO", on: false, msg: .Export(false) },
+        Choice { icon: EXPORT_ART, color: GREEN, label: "MP4 VISUALIZER", on: false, msg: .Export(true) }
+    ]
+    menu(mut v, v.width() - GUTTER - 204.0, 44.0, 204.0, "EXPORT", .ExportMenu, choices)
+}
+
 priv fn status_menu(s: Studio, mut v: ui.View<Msg>) {
     let dated = dated_status(s.day, s.today, has_takes(s, s.day))
     let now = chosen_status(s, s.day)
@@ -983,8 +1062,9 @@ priv fn loss(s: Studio, i: u64) -> str {
     else if n == 1 { "ITS CLIP ON THE TIMELINE GOES TOO." }
     else { "ITS $n CLIPS ON THE TIMELINE GO TOO." }
 }
-/// Ask before deleting a sample. A click anywhere outside keeps it.
-priv fn remove_dialog(s: Studio, mut v: ui.View<Msg>, i: u64) {
+/// Ask before removing a sample or day art. A click anywhere outside keeps it.
+priv fn remove_dialog(s: Studio, mut v: ui.View<Msg>, target: Removal) {
+    let cover = target is .Art
     let w = 400.0f32
     v.stack("ask", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, bg: .Some(ui.Color.from_rgb(BG, 0.75)) }) }) { mut v =>
         v.key(.Enter, ui.Mods {}, .Remove)
@@ -992,15 +1072,21 @@ priv fn remove_dialog(s: Studio, mut v: ui.View<Msg>, i: u64) {
         v.rect("outside", ui.Box { h: .Fill })
         v.on_click(.Cancel)
         v.row("place", at((v.width() - w) / 2.0, v.height() / 2.0 - 90.0)) { mut v =>
-            panel(mut v, "box", "DELETE SAMPLE", w, .Hug, 14.0) { mut v =>
-                big(mut v, "title", "DELETE ${take(s, i)}?", PAPER)
-                text(mut v, "clips", loss(s, i), if uses(s, i) > 0 { RED } else { DIM })
-                text(mut v, "file", "ITS WAV FILE MOVES TO THE TRASH.", DIM)
-                text(mut v, "undo", "UNDO CANNOT BRING IT BACK.", DIM)
+            panel(mut v, "box", if cover { "DAY ART" } else { "DELETE SAMPLE" }, w, .Hug, 14.0, .None) { mut v =>
+                if target is .Sample(i) {
+                    big(mut v, "title", "DELETE ${take(s, i)}?", PAPER)
+                    text(mut v, "clips", loss(s, i), if uses(s, i) > 0 { RED } else { DIM })
+                    text(mut v, "file", "ITS WAV FILE MOVES TO THE TRASH.", DIM)
+                    text(mut v, "undo", "UNDO CANNOT BRING IT BACK.", DIM)
+                } else {
+                    big(mut v, "title", "REMOVE JAN ${s.day} ART?", PAPER)
+                    text(mut v, "file", "THIS DAY'S COPY MOVES TO THE TRASH.", DIM)
+                    text(mut v, "original", "YOUR ORIGINAL IMAGE STAYS IN PLACE.", DIM)
+                }
                 v.row("answer", ui.Box { gap: 8.0, pad: ui.Insets { top: 6.0 } }) { mut v =>
                     let half = (w - 38.0) / 2.0
                     pad(mut v, "keep", half, .Cancel, "", "CANCEL", "ESC", BLUE, false)
-                    pad(mut v, "delete", half, .Remove, "", "DELETE", "ENTER", RED, false)
+                    pad(mut v, "delete", half, .Remove, "", if cover { "REMOVE" } else { "DELETE" }, "ENTER", RED, false)
                 }
             }
         }
@@ -1027,6 +1113,8 @@ priv fn heading(s: Studio, mut v: ui.View<Msg>) {
         let name = if deck_of(v.width()).tight { WEEK[weekday(s.day)] } else { NAMES[weekday(s.day)] }
         big(mut v, "name", "$name, JANUARY ${s.day}", PAPER)
         v.space()
+        let mastered = s.master.len() > 0 && s.master[0] > 0.0
+        lamp(mut v, "master", "MASTER", .MasterMenu, if !mastered { LINE } else if s.master[9] == 3.0 { RED } else if s.master[9] == 1.0 { PINK } else { GREEN }, mastered)
         lamp(mut v, "agent", "AGENT", .AgentMenu, if s.agents == AGENTS_ON { GREEN } else if s.agents == AGENTS_BLOCKED { RED } else { LINE }, s.agents == AGENTS_ON)
         if s.koala_found || s.koala == KOALA_ON {
             let on = s.koala == KOALA_ON
@@ -1042,7 +1130,7 @@ priv fn heading(s: Studio, mut v: ui.View<Msg>) {
         }
         let on = can_export(s) && !s.recording && s.exporting == 0
         v.row("export", ui.Box { w: .Fixed(EXPORT_W), h: .Fixed(24.0), align: .Center, justify: .Center, gap: 7.0, style: live(mut v, BG, if on { TILE } else { BG }, if on { DIM } else { TILE }) }) { mut v =>
-            if on { v.on_click(.Export) }
+            if on { v.on_click(.ExportMenu) }
             art(mut v, "icon", EXPORT_ART, 1.0, if on { PAPER } else { FAINT })
             text(mut v, "name", "EXPORT", if on { PAPER } else { FAINT })
         }
@@ -1052,7 +1140,7 @@ priv fn heading(s: Studio, mut v: ui.View<Msg>) {
 /// Something worth saying in words, or nothing.
 priv fn notice(s: Studio) -> str {
     match s.error {
-        1 => "Cannot read or save this session. Check your Music folder permissions."
+        1 => "Cannot read or save this session. Check permissions or choose another folder in STORAGE."
         2 => "Waiting for microphone access…"
         3 => "Allow microphone access in System Settings → Privacy & Security."
         4 => "Recording failed. Check the input and available disk space."
@@ -1068,8 +1156,11 @@ priv fn notice(s: Studio) -> str {
         14 => "This day's Koala song cannot be read. Changes in Koala will not be saved."
         16 => "The sample is gone from this day, but its WAV could not be moved to the Trash. Click FILES to find it."
         17 => "Could not stretch this sample."
+        19 => "Master failed. Check the WAV files and 15 minute limit, or bypass MASTER."
+        18 => "Day art removed, but the image could not be moved to the Trash. Click FILES to find it."
         15 => "Agents cannot connect. Something else, perhaps another jamjamjam, is using the port."
         _ => if s.recording { if s.loop_on { "Recording straight through, without looping. Press R to finish." } else { "Recording. Press R to finish and return to the start of this take." } }
+            else if s.waiting_master { "Preparing master for playback…" }
             else if s.exporting == 1 { "Choose where to save January ${s.day}." }
             else if s.exporting == 2 { "Exporting January ${s.day}…" }
             else if s.exported { "January ${s.day} exported." }
@@ -1133,6 +1224,13 @@ priv fn keys(s: Studio, mut v: ui.View<Msg>, g: Grid) {
         return
     }
     let cmd = ui.Mods { cmd: true }
+    if s.master_menu {
+        v.key(.Escape, ui.Mods {}, .MasterMenu)
+        v.key(.Space, ui.Mods {}, .Play)
+        v.key(.Home, ui.Mods {}, .Stop)
+        v.key(.Char { ch: 122 }, cmd, .Undo)
+        return
+    }
     let mid = zoom_point(s)
     // + shares its key with =, and has one of its own on a number pad.
     for mods in [ui.Mods { ctrl: true }, ui.Mods { ctrl: true, shift: true }, cmd, ui.Mods { cmd: true, shift: true }] {
@@ -1160,7 +1258,8 @@ priv fn keys(s: Studio, mut v: ui.View<Msg>, g: Grid) {
     v.key(.Right, ui.Mods {}, .Nudge(1.0))
     v.key(.Char { ch: 100 }, cmd, .Duplicate)
     v.key(.Char { ch: 122 }, cmd, .Undo)
-    v.key(.Char { ch: 101 }, cmd, .Export)
+    v.key(.Char { ch: 44 }, cmd, .Storage)
+    v.key(.Char { ch: 101 }, cmd, .ExportMenu)
 }
 
 priv fn draw(s: Studio, mut v: ui.View<Msg>) {
@@ -1180,12 +1279,14 @@ priv fn draw(s: Studio, mut v: ui.View<Msg>) {
                 footer(s, mut v)
             }
         }
+        if s.master_menu { master_panel(s, mut v) }
+        if s.export_menu { export_menu(mut v) }
         if s.menu { input_menu(s, mut v) }
         if s.choosing { status_menu(s, mut v) }
         if s.agent_menu { agent_menu(s, mut v) }
         if s.chopping { chop_menu(s, mut v) }
         if s.stretching { stretch_menu(s, mut v) }
-        if s.removing is .Some(i) && i < s.samples.len() { remove_dialog(s, mut v, i) }
+        if s.removing is .Some(target) { remove_dialog(s, mut v, target) }
         // A sample on its way from the bin follows the pointer until it is over the timeline.
         if s.drag is .Some(d) && d.from_bin && d.moved && !d.over {
             v.row("ghost", at(d.x + g.x + 10.0, d.y + g.y + 6.0)) { mut v => tag(mut v, "chip", take(s, d.i), ink_of(s, d.i)) }

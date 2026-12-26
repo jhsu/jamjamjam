@@ -46,7 +46,7 @@ export MACOSX_DEPLOYMENT_TARGET=15.0 BLOOD_CPU=generic
 blood check
 blood test
 blood lint
-clang -fobjc-arc playback_test.m server.m -framework AppKit -framework AVFoundation \
+clang -fobjc-arc playback_test.m server.m movie.m master.m -framework CoreVideo -framework CoreMedia -framework CoreGraphics -framework ImageIO -framework AppKit -framework AVFoundation \
     -framework AudioToolbox -framework CoreAudio -framework CoreAudioKit \
     -framework CoreText -framework UniformTypeIdentifiers -o "$tmp/playback-test"
 "$tmp/playback-test"
