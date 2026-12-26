@@ -1,6 +1,10 @@
-# jamjamjam
+# ![jamjamjam — January 2027 audio journal](assets/readme/hero.png)
 
-A native January 2027 audio journal for Apple Silicon Macs running macOS 15 or later. Blood 0.0.19 draws the interface and manages the transport. An Objective-C bridge (`audio.m`) uses AVFoundation for microphone capture and playback, and `server.m` answers agents.
+Record a take, layer it with others and save a session for each day of January 2027. jamjamjam runs on Apple Silicon Macs with macOS 15 or later.
+
+![January 12 session with five takes arranged across five layers, the calendar and playback controls](assets/readme/studio.png)
+
+Blood 0.0.19 draws the interface and manages the transport. An Objective-C bridge (`audio.m`) uses AVFoundation for microphone capture and playback, and `server.m` answers agents.
 
 The interface follows the look of [TOTEMui](https://totem.iltim.as), redrawn in Blood. Its font, Departure Mono by Helena Zhang, is bundled from `fonts/` with its licence.
 
@@ -80,6 +84,8 @@ The ruler counts bars, and the lines across the layers mark bars and beats. Zoom
 Each day keeps its own tempo, starting at 120 in 4/4. Changing it moves the grid, not the clips, and never stretches sound. Koala keeps its own tempo, so set the same number there. Tempo changes are not part of undo.
 
 ## Loop
+
+![A four-second loop spans bars 5 and 6, with TAKE 02 selected on LAYER 2](assets/readme/loop.png)
 
 - Drag in the strip above the ruler to draw a loop region. Drag its ends to resize it or its middle to move it. The same snapping applies.
 - **L**, the **Loop** button or a click on the region turns looping on and off. With no region yet, it loops the selected clip or the whole day.
