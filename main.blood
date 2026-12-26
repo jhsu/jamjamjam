@@ -14,6 +14,10 @@ priv extern service Audio {
     fn info(i: u64, field: u64) -> f64 = "jam_info"
     fn peak(sample: u64, index: u64) -> f64 = "jam_peak"
     fn edit(op: u64, i: u64, at: f64, lane: u64, from: f64, length: f64) -> u64 = "jam_edit"
+    fn clip_fade(i: u64, fade_in: f64, fade_out: f64) -> u64 = "jam_clip_fade"
+    fn layer_gain(lane: u64, db: f64) -> u64 = "jam_layer_gain"
+    fn layer_solo(lane: u64, on: u64) -> u64 = "jam_layer_solo"
+    fn chop(i: u64, div: u64) -> u64 = "jam_chop"
     fn start(at: f64, record: u64) -> u64 = "jam_start"
     fn stop() -> u64 = "jam_stop"
     fn time() -> f64 = "jam_time"
@@ -49,6 +53,10 @@ priv extern service Audio {
     fn permission() -> u64 = "jam_permission"
     fn load_font() -> u64 = "jam_load_font"
     fn reveal() = "jam_reveal"
+    fn art_bell() -> u64 = "jam_art_bell"
+    fn art_seen() = "jam_art_seen"
+    fn art_rgba(mut out: [u8]) -> u64 = "jam_art_rgba"
+    fn watch_drop() = "jam_watch_drop"
     fn export() = "jam_export"
     fn exporting() -> u64 = "jam_exporting"
 }
@@ -61,6 +69,24 @@ priv extern service Audio {
     from: f64 = 0.0
     lane: u64
     mute: bool
+    /// Fades in seconds at the clip's outside edges.
+    fade_in: f32 = 0.0
+    fade_out: f32 = 0.0
+    /// The layer's volume in decibels, carried by its clips.
+    gain: f32 = 0.0
+    /// Whether this layer is soloed.
+    solo: bool = false
+}
+
+/// A clip edge being pulled to set a fade.
+@derive(Copy) priv struct FadeDrag {
+    i: u64
+    /// Whether it is the fade out rather than the fade in.
+    end: bool
+    x: f32
+    fade_in: f64
+    fade_out: f64
+    moved: bool = false
 }
 priv struct Sample {
     /// Its take number, which it keeps when others are removed.
@@ -164,6 +190,9 @@ priv struct Studio {
     /// 0 not exporting, 1 choosing a file, 2 writing it.
     exporting: u64 = 0
     exported: bool = false
+    /// The uploaded day artwork, as its renderer image number (0 for none).
+    art_raw: u32 = 0
+    art_dirty: bool = true
     sel: Option<u64> = .None
     /// The sample being heard by itself.
     listening: Option<u64> = .None
@@ -174,6 +203,9 @@ priv struct Studio {
     hover: Option<u64> = .None
     drag: Option<Drag> = .None
     trim: Option<Trim> = .None
+    fading: Option<FadeDrag> = .None
+    /// Whether the auto-chop menu is open.
+    chopping: bool = false
     scrub: bool = false
     resume: bool = false
     snap: bool = true
@@ -220,6 +252,7 @@ priv struct Studio {
     Folder
     Export
     Exporting
+    Art
     Scrub { t: f64, free: bool }
     ScrubEnd
     Hover(Option<u64>)
@@ -230,6 +263,13 @@ priv struct Studio {
     TrimGrab { clip: u64, end: bool, at: Spot }
     TrimMove(Spot)
     TrimDrop
+    FadeGrab { clip: u64, end: bool, at: Spot }
+    FadeMove(Spot)
+    FadeDrop
+    Gain { lane: u64, db: f64 }
+    Solo(u64)
+    ChopMenu
+    Chop(u64)
     Split
     Crop
     Cancel
@@ -393,6 +433,26 @@ priv fn carry(mut s: Studio, p: Spot) {
     if p.roll > 0.0 && s.top < p.most { s.top += 1 }
 }
 
+priv fn fade_grab(mut s: Studio, i: u64, end: bool, p: Spot) {
+    if i >= s.clips.len() { return }
+    let c = s.clips[i]
+    s.sel = .Some(i)
+    s.fading = .Some(FadeDrag { i, end, x: p.x, fade_in: c.fade_in.to_f64(), fade_out: c.fade_out.to_f64() })
+}
+/// Pull a fade along the clip from the edge the pointer holds.
+priv fn fade_move(mut s: Studio, p: Spot) {
+    let .Some(d) = s.fading else { return }
+    if !d.moved && gap(p.x.to_f64(), d.x.to_f64()) <= 3.0 { return }
+    let c = s.clips[d.i]
+    if d.end {
+        let out = round_hundredths(std.num.clamp(c.start + c.length - p.t, 0.0, c.length))
+        s.fading = .Some(FadeDrag { moved: true, fade_out: out, ..d })
+    } else {
+        let fin = round_hundredths(std.num.clamp(p.t - c.start, 0.0, c.length))
+        s.fading = .Some(FadeDrag { moved: true, fade_in: fin, ..d })
+    }
+}
+
 priv fn trim_grab(mut s: Studio, i: u64, end: bool, p: Spot) {
     let c = s.clips[i]
     let edge = if end { c.start + c.length } else { c.start }
@@ -530,6 +590,8 @@ priv fn refresh(mut s: Studio) needs { Audio } {
         let c = Clip {
             sample: Audio.info(i, 1).to_u64(), start: Audio.info(i, 0), length: Audio.info(i, 3), from: Audio.info(i, 6)
             lane: Audio.info(i, 5).to_u64(), mute: Audio.info(i, 2) > 0.0
+            fade_in: Audio.info(i, 10).to_f32(), fade_out: Audio.info(i, 11).to_f32()
+            gain: Audio.info(i, 12).to_f32(), solo: Audio.info(i, 13) > 0.0
         }
         s.end = std.num.max(s.end, c.start + c.length)
         s.lanes = std.num.max(s.lanes, c.lane + 1)
@@ -538,6 +600,28 @@ priv fn refresh(mut s: Studio) needs { Audio } {
     s.can_undo = Audio.count(2) > 0
     s.hover = .None
     if s.sel is .Some(i) && i >= s.clips.len() { s.sel = .None }
+}
+
+priv fn lane_gain(s: Studio, lane: u64) -> f64 {
+    for c in s.clips { if c.lane == lane { return c.gain.to_f64() } }
+    0.0
+}
+priv fn lane_solo(s: Studio, lane: u64) -> bool {
+    for c in s.clips { if c.lane == lane { return c.solo } }
+    false
+}
+priv fn any_solo(s: Studio) -> bool {
+    for c in s.clips { if c.solo { return true } }
+    false
+}
+/// Whether a clip is silent because it is muted, or because another layer is soloed.
+priv fn silenced(s: Studio, c: Clip) -> bool {
+    c.mute || (any_solo(s) && !c.solo)
+}
+priv fn round_hundredths(x: f64) -> f64 { (x * 100.0 + 0.5).to_u64().to_f64() / 100.0 }
+priv fn secs(x: f64) -> str {
+    let n = (x * 100.0 + 0.5).to_u64()
+    "${n / 100}.${two(n % 100)}"
 }
 
 /// Room for text from audio.m.
@@ -579,7 +663,8 @@ priv fn show_koala(mut s: Studio, mut cmds: ui.Cmds<Msg>) needs { Audio } {
 }
 
 priv fn select_day(mut s: Studio, day: u64) needs { Audio } {
-    s = Studio { day, snap: s.snap, koala: s.koala, watching: s.watching, agents: s.agents, listen_tick: s.listen_tick }
+    let art = s.art_raw
+    s = Studio { day, snap: s.snap, koala: s.koala, watching: s.watching, agents: s.agents, listen_tick: s.listen_tick, art_raw: art, art_dirty: true }
     list_inputs(mut s)
     s.error = Audio.open(day)
     if s.error == 0 { refresh(mut s); if Audio.koala_bad() == 1 { s.error = 14 } } else { list_days(mut s) }
@@ -629,7 +714,7 @@ priv fn start(mut s: Studio, record: bool, mut cmds: ui.Cmds<Msg>) needs { Audio
     if s.error == 8 { list_inputs(mut s) }
     // Koala was closed, and is opening now.
     if s.error == 10 { watch_koala(mut s, mut cmds) }
-    if record { s.menu = false; s.choosing = false; loop_cancel(mut s); s.drag = .None; s.trim = .None; s.scrub = false; s.sel = .None }
+    if record { s.menu = false; s.choosing = false; s.chopping = false; loop_cancel(mut s); s.drag = .None; s.trim = .None; s.fading = .None; s.scrub = false; s.sel = .None }
     if s.playing || s.pending { cmds.after(std.time.millis(33), .Tick(s.epoch)) }
 }
 
@@ -689,7 +774,7 @@ priv fn set_tempo(mut s: Studio, bpm: f64) needs { Audio } {
 /// Why an agent must wait: 1 recording, 2 something held by the pointer, 3 exporting.
 priv fn busy(s: Studio) -> u64 {
     if s.recording || s.pending { 1 }
-    else if s.drag is .Some(_) || s.trim is .Some(_) || s.loop_drag is .Some(_) || s.scrub { 2 }
+    else if s.drag is .Some(_) || s.trim is .Some(_) || s.fading is .Some(_) || s.loop_drag is .Some(_) || s.scrub { 2 }
     else if s.exporting > 0 { 3 }
     else { 0 }
 }
@@ -736,6 +821,29 @@ priv fn answer_agents(mut s: Studio, mut cmds: ui.Cmds<Msg>) needs { Audio } {
         s.copied = false
     }
 }
+priv const ART_PX: u64 = 256
+/// Bring the uploaded day artwork in line with the open day's art file.
+priv fn sync_art(mut s: Studio, mut app: ui.app.Runner<ui.app.Main, Msg>) needs { Audio, ui.WindowHost } {
+    if !s.art_dirty { return }
+    let bytes = blank(ART_PX * ART_PX * 4)
+    let has = Audio.art_rgba(mut bytes.items.slice_mut(0, ART_PX * ART_PX * 4)) == 1
+    let old = s.art_raw
+    let fresh: u32 = 0
+    let done = app.with_window(ui.app.MAIN, { mut sh =>
+        if has {
+            let rgba = bytes.view_of()
+            let id = if old != 0 { sh.replace_image(ui.ImageId { raw: old }, rgba, ART_PX, ART_PX) } else { sh.upload_image(rgba, ART_PX, ART_PX) }
+            fresh = id.raw
+        } else if old != 0 {
+            sh.release_image(ui.ImageId { raw: old })
+        }
+    })
+    if !done { return }
+    s.art_raw = fresh
+    s.art_dirty = false
+    app.invalidate(ui.app.MAIN)
+}
+
 priv fn keep_up(mut s: Studio, held: Option<u64>) needs { Audio } {
     refresh(mut s)
     if held is .Some(id) {
@@ -747,6 +855,11 @@ priv fn keep_up(mut s: Studio, held: Option<u64>) needs { Audio } {
 priv fn on(mut s: Studio, msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Audio } {
     // The app may be left open past midnight.
     s.today = Audio.today()
+    if msg is .Art {
+        Audio.art_seen()
+        s.art_dirty = true
+        return
+    }
     if msg is .KoalaTick {
         s.watching = false
         watch_koala(mut s, mut cmds)
@@ -892,7 +1005,7 @@ priv fn on(mut s: Studio, msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Audio } {
             s.drag = .Some(Drag { from_bin: true, i: sample, length: s.samples[sample].length, x, y })
         }
         .Drag(p) => carry(mut s, p)
-        .Cancel => { if s.removing is .Some(_) { s.removing = .None; return }; s.menu = false; s.agent_menu = false; loop_cancel(mut s); s.drag = .None; s.trim = .None; s.sel = .None; if s.scrub { s.scrub = false; s.resume = false } }
+        .Cancel => { if s.removing is .Some(_) { s.removing = .None; return }; s.menu = false; s.agent_menu = false; s.chopping = false; loop_cancel(mut s); s.drag = .None; s.trim = .None; s.fading = .None; s.sel = .None; if s.scrub { s.scrub = false; s.resume = false } }
         .Drop => {
             let .Some(d) = s.drag else { return }
             s.drag = .None
@@ -913,6 +1026,49 @@ priv fn on(mut s: Studio, msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Audio } {
             let .Some(d) = s.trim else { return }
             s.trim = .None
             if d.moved { crop(mut s, d.i, d.start, d.from, d.length) }
+        }
+        .FadeGrab { clip, end, at } => {
+            if s.recording || s.pending || clip >= s.clips.len() { return }
+            s.drag = .None
+            s.trim = .None
+            fade_grab(mut s, clip, end, at)
+        }
+        .FadeMove(p) => fade_move(mut s, p)
+        .FadeDrop => {
+            let .Some(d) = s.fading else { return }
+            s.fading = .None
+            if d.moved && d.i < s.clips.len() {
+                let id = Audio.info(d.i, 8).to_u64()
+                s.error = Audio.clip_fade(d.i, d.fade_in, d.fade_out)
+                keep_up(mut s, .Some(id))
+                check_edit(mut s)
+            }
+        }
+        .Gain { lane, db } => {
+            if s.recording || s.pending { return }
+            s.error = Audio.layer_gain(lane, std.num.clamp(db, -60.0, 6.0))
+            refresh(mut s)
+        }
+        .Solo(lane) => {
+            if s.recording || s.pending { return }
+            let on = !lane_solo(s, lane)
+            s.error = Audio.layer_solo(lane, if on { 1u64 } else { 0 })
+            refresh(mut s)
+        }
+        .ChopMenu => {
+            if s.recording || s.pending || s.sel is .None { s.chopping = false; return }
+            s.menu = false; s.choosing = false; s.agent_menu = false
+            s.chopping = !s.chopping
+        }
+        .Chop(div) => {
+            s.chopping = false
+            if s.recording || s.pending { return }
+            let .Some(i) = s.sel else { return }
+            if i >= s.clips.len() { return }
+            let id = Audio.info(i, 8).to_u64()
+            s.error = Audio.chop(i, div)
+            keep_up(mut s, .Some(id))
+            check_edit(mut s)
         }
         .Split => {
             if s.recording || s.pending || !can_split(s) { return }
@@ -1030,6 +1186,7 @@ priv fn on(mut s: Studio, msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Audio } {
         }
         .Koala => show_koala(mut s, mut cmds)
         .KoalaTick | .ListenTick => {}
+        .Art => {}
         .Agent => {}
         .AgentMenu => { s.agent_menu = !s.agent_menu }
         .Agents(want) => {
@@ -1072,13 +1229,21 @@ pub fn main() -> u8 {
         // Without the font, text falls back to the system face.
         if Audio.load_font() == 1 { app.font(FACE, "Departure Mono") }
         Audio.watch_pinch()
+        Audio.watch_drop()
         let bell = Audio.agent_bell().to_i32()
+        let art_bell = Audio.art_bell().to_i32()
         state.agents = Audio.agents(2)
         if state.agents == AGENTS_BLOCKED { state.error = 15 }
         while app.next(mut state,
-            { _, mut shell => shell.window(ui.app.MAIN, "jamjamjam", 1240.0, 780.0); shell.fd(bell, .Agent) },
+            { _, mut shell =>
+                shell.window(ui.app.MAIN, "jamjamjam", 1240.0, 780.0)
+                shell.fd(bell, .Agent)
+                if art_bell >= 0 { shell.fd(art_bell, .Art) }
+            },
             { _, s, mut v => draw(s, mut v) },
-            { mut s, move msg, mut cmds => on(mut s, msg, mut cmds) }) {}
+            { mut s, move msg, mut cmds => on(mut s, msg, mut cmds) }) {
+            sync_art(mut state, mut app)
+        }
         let _ = Audio.stop()
         let _ = Audio.koala_off()
         0

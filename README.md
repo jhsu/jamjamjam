@@ -78,12 +78,19 @@ To play it from a phone, turn on **Koala Connect** under Settings, General in Ko
 - Click the play button on a sample to hear it by itself, and again to stop. The timeline pauses while you listen, and playing or recording stops the sample.
 - Click **×** on a sample to delete it. You are asked first, because its clips go with it and **⌘Z** cannot bring them back. Its WAV moves to the Trash. The other takes keep their names.
 - Clips snap to the beat grid, the playhead and each other's edges. The playhead snaps too, which makes it easy to split on a beat. Hold **⌘** while dragging to place freely, or turn off **Snap**.
-- With a clip selected: **←** / **→** nudge, **⌘D** duplicates, **Delete** removes it (the sample stays in the sidebar), **M** mutes its layer.
+- With a clip selected: **←** / **→** nudge, **⌘D** duplicates, **Delete** removes it (the sample stays in the sidebar), **M** mutes its layer, **H** opens auto-chop.
 - **S** splits the selected clip at the playhead. With nothing selected it splits every clip under the playhead. Click the timeline to place the playhead, then the clip to select it.
 - Drag either end of a clip to crop it, or drag it back out to bring the sound back. The handles show when you point at a clip.
 - **C** crops the selected clip to the loop region, whether or not looping is on.
-- Splitting and cropping never change the recording. The full take stays in the sidebar. Cuts are exact, with no fade, so a cut through a loud part can click.
+- **Fades:** drag the top-left or top-right corner of a selected clip to set its fade in or fade out. The fade shows as a line over the waveform; drag it back to the edge to clear it. Every clip edge also gets a few milliseconds of fade automatically, and touching pieces of the same clip stay joined without a dip, so cuts do not click.
+- **Auto-chop:** select a clip and click **CHOP** (or press **H**). **BY HITS** splits it at detected transients; **BY BAR**, **BY BEAT**, **BY 8TH** and **BY 16TH** split it on the tempo grid. Slices stay in place, keep the layer's sound settings and are one **⌘Z** step.
+- **Day art:** drag an image file (or an image from another app) onto the window. It is saved as `art.<ext>` beside the day's takes and shown in the **DAY ART** panel in the sidebar. Drop another image to replace it.
+- Splitting, cropping, fading and chopping never change the recording. The full take stays in the sidebar.
 - **⌘Z** undoes changes made since you opened the day.
+
+### Mix a layer
+
+Each layer header has a mute button, a **S** solo button and **-** / **+** volume buttons. Click the gain readout to reset it to 0 dB. Volume runs from -60 dB to +6 dB in 1 dB steps and belongs to the layer, so clips added or moved onto it share it; a muted clip wins over a soloed layer. Soloing a layer silences the other layers until you switch it off. All of these are part of **⌘Z** undo.
 - Pinch on the trackpad, press **⌃ +** / **⌃ -** (or **⌘ +** / **⌘ -**), or hold **⌘** and scroll to zoom. Pinching zooms around your fingers and the keys around the playhead. Sideways scroll pans, and **Fit** shows the whole day.
 
 A clip dropped on a muted layer is muted too.
@@ -118,7 +125,7 @@ An agent such as Claude Code can help with the day you have open, through a [Mod
 2. Open the menu again, choose **Copy Claude Code command** and run it in a terminal. For other agents, add `http://127.0.0.1:20270/mcp` as an HTTP (streamable) MCP server.
 3. Ask for something, such as "chop TAKE 02 at its hits and put them on the eighths of bar 1".
 
-Agents can read the day, measure a sample's loudness and hits, import sound files as samples, place, move, crop, split and remove clips, mute layers, set the tempo, loop and status, and play or stop. They cannot record, export, delete samples or switch days.
+Agents can read the day, measure a sample's loudness and hits, import sound files as samples, place, move, crop, split and remove clips, set layer volume and solo, set clip fades, measure the mix's loudness and peaks, master and export a WAV to a path on this Mac, set the tempo, loop and status, and play or stop. Read the day to see each clip's fade in, fade out, layer volume and solo state. They cannot record, delete samples or switch days.
 
 - The footer shows what an agent last did. **⌘Z** undoes its clip edits like your own, one step for each request it makes. Tempo, loop, status and imported samples are not part of undo.
 - Agents are turned away while you record, drag something or export, and if you have moved to another day since they last looked. They can undo only their own changes.
@@ -131,6 +138,6 @@ Click **EXPORT** beside the day's status, or press **⌘E**, to save the selecte
 
 ## Files
 
-Each day saves mono WAV files, a session.plist and any koala.plist under `~/Music/jamjamjam/2027-01-DD/`. Keep these together. Click **FILES** in the Samples panel to open the selected day. Set `JAM_SESSIONS` to an absolute directory to use a separate library for testing, and `JAM_PORT` to let agents connect on another port for that run.
+Each day saves mono WAV files, a session.plist, any koala.plist and its `art.<ext>` image under `~/Music/jamjamjam/2027-01-DD/`. Keep these together. Click **FILES** in the Samples panel to open the selected day. Set `JAM_SESSIONS` to an absolute directory to use a separate library for testing, and `JAM_PORT` to let agents connect on another port for that run.
 
 Run `blood test`, `blood check`, and `blood lint main.blood view.blood jam_tests.blood` for local checks.

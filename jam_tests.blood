@@ -282,11 +282,56 @@ test "agents wait while the user is recording, moving something or exporting" {
     trim_grab(mut s, 0, false, spot(s, g, 100.0, RULER + 10.0, false))
     assert busy(s) == 2
     s.trim = .None
+    fade_grab(mut s, 0, false, spot(s, g, 100.0, RULER + 10.0, false))
+    assert busy(s) == 2
+    s.fading = .None
     s.exporting = 1
     assert busy(s) == 3
     s.exporting = 0
     s.recording = true
     assert busy(s) == 1
+}
+
+test "fades are pulled from a clip's corners, within the clip" {
+    let s = sample_day()
+    let g = frame(s)
+    // The 6 s clip runs from 3 s to 9 s, which is x = 100 to 300.
+    fade_grab(mut s, 0, false, spot(s, g, 100.0, RULER + 10.0, false))
+    assert s.fading is .Some(a) && a.fade_in == 0.0 && a.fade_out == 0.0
+    // A small wobble does not set a fade.
+    fade_move(mut s, spot(s, g, 102.0, RULER + 10.0, false))
+    assert s.fading is .Some(b) && !b.moved
+    fade_move(mut s, spot(s, g, 200.0, RULER + 10.0, false))
+    assert s.fading is .Some(c) && c.moved && near(c.fade_in, 3.0) && c.fade_out == 0.0
+    fade_move(mut s, spot(s, g, 900.0, RULER + 10.0, false))
+    assert s.fading is .Some(d) && near(d.fade_in, 6.0)
+    // The fade out grows from the other corner.
+    s.fading = .None
+    fade_grab(mut s, 0, true, spot(s, g, 300.0, RULER + 10.0, false))
+    fade_move(mut s, spot(s, g, 200.0, RULER + 10.0, false))
+    assert s.fading is .Some(e) && e.moved && near(e.fade_out, 3.0) && e.fade_in == 0.0
+    fade_move(mut s, spot(s, g, 0.0, RULER + 10.0, false))
+    assert s.fading is .Some(f) && near(f.fade_out, 6.0)
+    fade_move(mut s, spot(s, g, 500.0, RULER + 10.0, false))
+    assert s.fading is .Some(h) && h.fade_out == 0.0
+    assert secs(0.25) == "0.25" && secs(1.0) == "1.00"
+}
+
+test "a layer's volume and solo show on its clips" {
+    let s = sample_day()
+    assert lane_gain(s, 0) == 0.0 && !lane_solo(s, 0) && !any_solo(s)
+    s.clips[0].gain = -6.0
+    s.clips[0].solo = true
+    assert lane_gain(s, 0) == -6.0 && lane_solo(s, 0) && any_solo(s)
+    // Solo silences the layers that are not soloed, until another is.
+    assert !silenced(s, s.clips[0]) && silenced(s, s.clips[1])
+    s.clips[0].solo = false
+    s.clips[1].solo = true
+    assert silenced(s, s.clips[0]) && !silenced(s, s.clips[1])
+    // Muting a clip silences it whatever its solo state.
+    s.clips[0].mute = true
+    assert silenced(s, s.clips[0])
+    assert gain_text(0.0) == "0dB" && gain_text(3.0) == "+3dB" && gain_text(-6.5) == "-6.5dB" && gain_text(-60.0) == "-60dB"
 }
 
 test "what an agent did shows in the footer unless something is wrong" {
