@@ -9,17 +9,37 @@ priv extern service Audio {
     fn count(bin: u64) -> u64 = "jam_count"
     fn info(i: u64, field: u64) -> f64 = "jam_info"
     fn peak(sample: u64, index: u64) -> f64 = "jam_peak"
-    fn edit(op: u64, i: u64, at: f64, lane: u64) -> u64 = "jam_edit"
+    fn edit(op: u64, i: u64, at: f64, lane: u64, from: f64, length: f64) -> u64 = "jam_edit"
     fn start(at: f64, record: u64) -> u64 = "jam_start"
     fn stop() -> u64 = "jam_stop"
     fn time() -> f64 = "jam_time"
     fn alive() -> u64 = "jam_alive"
     fn set_loop(from: f64, to: f64, on: u64) -> u64 = "jam_loop"
     fn loop_info(field: u64) -> f64 = "jam_loop_info"
+    fn tempo(field: u64) -> f64 = "jam_tempo"
+    fn set_tempo(bpm: f64, beats: u64) -> u64 = "jam_set_tempo"
+    fn watch_pinch() = "jam_watch_pinch"
+    fn pinch(field: u64) -> f64 = "jam_pinch"
     fn inputs() -> u64 = "jam_inputs"
     fn input() -> u64 = "jam_input"
     fn input_name(i: u64, mut out: [u8]) -> u64 = "jam_input_name"
     fn pick_input(i: u64) = "jam_pick_input"
+    fn from_koala() -> u64 = "jam_from_koala"
+    fn koala() -> u64 = "jam_koala"
+    fn koala_found() -> u64 = "jam_koala_found"
+    fn koala_show() = "jam_koala_show"
+    fn koala_keep() -> u64 = "jam_koala_keep"
+    fn koala_bad() -> u64 = "jam_koala_bad"
+    fn koala_off() -> u64 = "jam_koala_off"
+    fn find(id: u64) -> u64 = "jam_find"
+    fn agents(want: u64) -> u64 = "jam_agents"
+    fn agent_bell() -> u64 = "jam_agent_bell"
+    fn agent_next(busy: u64, status: u64, sel: u64, head: f64) -> u64 = "jam_agent_next"
+    fn agent_number(i: u64) -> f64 = "jam_agent_number"
+    fn agent_apply() -> u64 = "jam_agent_apply"
+    fn agent_done(error: u64) = "jam_agent_done"
+    fn agent_did(mut out: [u8]) -> u64 = "jam_agent_did"
+    fn agent_copy(what: u64) = "jam_agent_copy"
     fn level() -> f64 = "jam_level"
     fn hearing() -> u64 = "jam_hearing"
     fn permission() -> u64 = "jam_permission"
@@ -33,6 +53,8 @@ priv extern service Audio {
     sample: u64
     start: f64
     length: f64
+    /// How far into the sample the clip begins.
+    from: f64 = 0.0
     lane: u64
     mute: bool
 }
@@ -53,6 +75,19 @@ priv struct Sample {
     y: f32
     moved: bool = false
     over: bool = false
+}
+/// A clip being cropped by one of its ends.
+@derive(Copy) priv struct Trim {
+    i: u64
+    /// Whether it is held by its end rather than its start.
+    end: bool
+    /// Seconds between the held edge and the pointer.
+    grab: f64
+    x: f32
+    moved: bool = false
+    start: f64
+    from: f64
+    length: f64
 }
 /// Which part of the loop region the pointer has hold of.
 @derive(Copy, Eq) priv enum Grip { New, Start, End, Whole }
@@ -105,6 +140,20 @@ priv struct Studio {
     inputs: Vec<str> = []
     input: u64 = 0
     menu: bool = false
+    /// Whether the chosen input is Koala rather than a microphone.
+    from_koala: bool = false
+    /// Whether the Koala plugin is installed.
+    koala_found: bool = false
+    koala: u64 = KOALA_OFF
+    /// Whether a KoalaTick is on its way.
+    watching: bool = false
+    /// Whether agents may connect, as numbered below.
+    agents: u64 = AGENTS_OFF
+    /// Whether the menu about agents is open.
+    agent_menu: bool = false
+    /// What an agent did last, until the user does something.
+    agent_did: str = ""
+    copied: bool = false
     level: f32 = 0.0
     /// 0 not exporting, 1 choosing a file, 2 writing it.
     exporting: u64 = 0
@@ -112,9 +161,15 @@ priv struct Studio {
     sel: Option<u64> = .None
     hover: Option<u64> = .None
     drag: Option<Drag> = .None
+    trim: Option<Trim> = .None
     scrub: bool = false
     resume: bool = false
     snap: bool = true
+    bpm: f64 = 120.0
+    /// Beats in a bar.
+    beats: u64 = 4
+    /// The tempo being typed: its characters, the first in the highest byte in use.
+    typing: Option<u64> = .None
     loop_on: bool = false
     loop_a: f64 = 0.0
     loop_b: f64 = 0.0
@@ -138,22 +193,40 @@ priv struct Studio {
     Status(u64)
     Menu
     Input(u64)
+    Koala
+    KoalaTick
+    /// An agent's call is waiting.
+    Agent
+    AgentMenu
+    Agents(bool)
+    CopyAgent(u64)
     Folder
     Export
     Exporting
-    Scrub(f64)
+    Scrub { t: f64, free: bool }
     ScrubEnd
     Hover(Option<u64>)
     Grab { clip: u64, at: Spot }
     Pull { sample: u64, x: f32, y: f32 }
     Drag(Spot)
     Drop
+    TrimGrab { clip: u64, end: bool, at: Spot }
+    TrimMove(Spot)
+    TrimDrop
+    Split
+    Crop
     Cancel
     Delete
     Duplicate
     Undo
     Nudge(f64)
     Snap
+    Tempo(f64)
+    Beats
+    Type(u64)
+    TypeBack
+    TypeDone
+    Pinch { x: f32, w: f32 }
     LoopGrab { grip: Grip, at: Spot }
     LoopMove(Spot)
     LoopDrop
@@ -168,6 +241,26 @@ priv struct Studio {
 priv const MIN_SPAN: f64 = 4.0
 priv const MAX_SPAN: f64 = 1200.0
 priv const MIN_LOOP: f64 = 0.1
+/// The shortest a clip can be cut, as in audio.m.
+priv const MIN_CLIP: f64 = 0.05
+
+// How far along Koala is, as numbered in audio.m.
+priv const KOALA_OFF: u64 = 0
+priv const KOALA_OPENING: u64 = 1
+priv const KOALA_ON: u64 = 2
+priv const KOALA_NOT_OPENED: u64 = 3
+priv const KOALA_CRASHED: u64 = 4
+
+// Whether agents can connect, and what to do with a call from one, as numbered in audio.m.
+priv const AGENTS_OFF: u64 = 0
+priv const AGENTS_ON: u64 = 1
+priv const AGENTS_BLOCKED: u64 = 2
+priv const NO_CALL: u64 = 0
+priv const REARRANGE: u64 = 2
+priv const CATCH_UP: u64 = 3
+priv const CALL_LOOP: u64 = 4
+priv const CALL_PLAY: u64 = 5
+priv const CALL_STOP: u64 = 6
 
 priv const AUTO: u64 = 0
 priv const UPCOMING: u64 = 1
@@ -190,23 +283,72 @@ priv fn day_status(s: Studio, day: u64) -> u64 {
     if c == AUTO { dated_status(day, s.today, has_takes(s, day)) } else { c }
 }
 
-/// Seconds between ruler labels, chosen to fit about ten across.
-priv fn tick_step(span: f64) -> f64 {
-    for step in [0.5f64, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0] {
-        if span / step <= 10.0 { return step }
+priv const MIN_BPM: f64 = 20.0
+priv const MAX_BPM: f64 = 300.0
+
+// The grid counts in sixteenth notes, taking a beat as a quarter note.
+priv fn sixteenths(s: Studio, n: u64) -> f64 { n.to_f64() * 15.0 / s.bpm }
+/// How many sixteenths apart the lines are: beats or finer up close, whole bars from afar.
+priv fn grid_unit(s: Studio) -> u64 {
+    for n in [1u64, 2, 4] { if s.span / sixteenths(s, n) <= 64.0 { return n } }
+    bars_within(s, 64.0)
+}
+/// How many sixteenths apart the ruler's numbers are.
+priv fn label_unit(s: Studio) -> u64 {
+    if s.span / sixteenths(s, 4) <= 10.0 { 4 } else { bars_within(s, 10.0) }
+}
+/// The fewest bars, doubling from one, that divide the window into at most `most` parts.
+priv fn bars_within(s: Studio, most: f64) -> u64 {
+    let n = 4 * s.beats
+    while s.span / sixteenths(s, n) > most { n *= 2 }
+    n
+}
+/// The bar and beat at a time, both from 1.
+priv fn bar_beat(s: Studio, t: f64) -> str {
+    // A line's own time may fall a hair before it.
+    let beat = (t * s.bpm / 60.0 + 0.0001).to_u64()
+    "${beat / s.beats + 1}.${beat % s.beats + 1}"
+}
+
+/// The tempo to a tenth, without a needless zero.
+priv fn tempo_text(bpm: f64) -> str {
+    let n = (bpm * 10.0 + 0.5).to_u64()
+    if n % 10 == 0 { "${n / 10}" } else { "${n / 10}.${n % 10}" }
+}
+priv fn typed_text(typed: u64) -> str {
+    let out = ""
+    for k in 0..5u64 {
+        let ch = typed >> ((4 - k) * 8) & 255
+        if ch == 46 { out.push(".") } else if ch >= 48 && ch < 58 { std.text.push_u64(mut out, ch - 48) }
     }
-    300.0
+    out
+}
+/// What has been typed as a tempo in range, or nothing if it is not a number.
+priv fn typed_tempo(typed: u64) -> Option<f64> {
+    let n = 0u64
+    let digits = 0u64
+    let scale = 0u64
+    for k in 0..5u64 {
+        let ch = typed >> ((4 - k) * 8) & 255
+        if ch == 46 { if scale > 0 { return .None }; scale = 1 }
+        else if ch >= 48 && ch < 58 { n = n * 10 + ch - 48; digits += 1; scale *= 10 }
+    }
+    if digits == 0 { return .None }
+    let bpm = n.to_f64() / std.num.max(scale, 1u64).to_f64()
+    .Some(std.num.clamp((bpm * 10.0 + 0.5).to_u64().to_f64() / 10.0, MIN_BPM, MAX_BPM))
 }
 priv fn gap(a: f64, b: f64) -> f64 { if a > b { a - b } else { b - a } }
 
 /// Pull a clip's start or end onto a nearby grid line, clip edge or the playhead.
 priv fn snapped(s: Studio, at: f64, length: f64, skip: Option<u64>) -> f64 {
     let reach = s.span * 0.008
-    let step = tick_step(s.span) / 5.0
+    let step = sixteenths(s, grid_unit(s))
     let line = (at / step + 0.5).to_u64().to_f64() * step
     let best = if gap(at, line) < reach { line } else { at }
     let near = if gap(at, line) < reach { gap(at, line) } else { reach }
-    let marks: Vec<f64> = [0.0, s.head]
+    let marks: Vec<f64> = [0.0]
+    // While it is being placed, the playhead must not catch on itself.
+    if !s.scrub { marks.push(s.head) }
     for i in 0..s.clips.len() {
         if skip is .Some(k) && k == i { continue }
         marks.push(s.clips[i].start)
@@ -232,6 +374,48 @@ priv fn carry(mut s: Studio, p: Spot) {
     s.top = std.num.min(s.top, p.most)
     if p.roll < 0.0 && s.top > 0 { s.top -= 1 }
     if p.roll > 0.0 && s.top < p.most { s.top += 1 }
+}
+
+priv fn trim_grab(mut s: Studio, i: u64, end: bool, p: Spot) {
+    let c = s.clips[i]
+    let edge = if end { c.start + c.length } else { c.start }
+    s.sel = .Some(i)
+    s.trim = .Some(Trim { i, end, grab: p.t - edge, x: p.x, start: c.start, from: c.from, length: c.length })
+}
+/// Move the held end of a clip, never past the other end or the sound there is.
+priv fn trim_move(mut s: Studio, p: Spot) {
+    let .Some(d) = s.trim else { return }
+    if !d.moved && gap(p.x.to_f64(), d.x.to_f64()) <= 3.0 { return }
+    let c = s.clips[d.i]
+    let raw = std.num.max(p.t - d.grab, 0.0f64)
+    let t = if s.snap && !p.free { snapped(s, raw, 0.0, .Some(d.i)) } else { raw }
+    if d.end {
+        let length = std.num.clamp(t - c.start, MIN_CLIP, s.samples[c.sample].length - c.from)
+        s.trim = .Some(Trim { moved: true, length, ..d })
+    } else {
+        let first = std.num.max(c.start - c.from, 0.0f64)
+        let start = std.num.clamp(t, first, c.start + c.length - MIN_CLIP)
+        s.trim = .Some(Trim { moved: true, start, from: std.num.max(c.from + start - c.start, 0.0f64), length: c.start + c.length - start, ..d })
+    }
+    if p.over && p.pan != 0.0 { s.left = std.num.max(s.left + p.pan * s.span * 0.015, 0.0f64) }
+}
+
+priv fn splits(c: Clip, t: f64) -> bool { t - c.start >= MIN_CLIP && c.start + c.length - t >= MIN_CLIP }
+/// Whether the playhead is inside the selected clip, or inside any when none is selected.
+priv fn can_split(s: Studio) -> bool {
+    if s.sel is .Some(i) { return i < s.clips.len() && splits(s.clips[i], s.head) }
+    for c in s.clips { if splits(c, s.head) { return true } }
+    false
+}
+/// The selected clip cut down to the loop region, if that would leave some of it and remove some.
+priv fn cropped(s: Studio) -> Option<Clip> {
+    let .Some(i) = s.sel else { return .None }
+    if i >= s.clips.len() || s.loop_b <= s.loop_a { return .None }
+    let c = s.clips[i]
+    let a = std.num.max(c.start, s.loop_a)
+    let b = std.num.min(c.start + c.length, s.loop_b)
+    if b - a < MIN_CLIP || (a == c.start && b == c.start + c.length) { return .None }
+    .Some(Clip { start: a, from: c.from + a - c.start, length: b - a, ..c })
 }
 
 priv fn loop_grab(mut s: Studio, grip: Grip, p: Spot) {
@@ -272,7 +456,7 @@ priv fn loop_around(mut s: Studio) {
         s.loop_b = s.loop_a + std.num.max(s.clips[i].length, MIN_LOOP)
     } else {
         s.loop_a = 0.0
-        s.loop_b = if s.end > MIN_LOOP { s.end } else { tick_step(s.span) * 2.0 }
+        s.loop_b = if s.end > MIN_LOOP { s.end } else { sixteenths(s, 16 * s.beats) }
     }
 }
 /// Where playback begins when asked to start at the playhead.
@@ -294,13 +478,17 @@ priv fn zoom(mut s: Studio, by: f64, at: f64) {
     s.left = std.num.max(at - (at - s.left) * span / s.span, 0.0f64)
     s.span = span
 }
+/// Zoom around the playhead when it is in view, otherwise the middle.
+priv fn zoom_point(s: Studio) -> f64 {
+    if s.head >= s.left && s.head <= s.left + s.span { s.head } else { s.left + s.span / 2.0 }
+}
 priv fn fit(mut s: Studio) {
     s.left = 0.0
     s.span = std.num.clamp(s.end * 1.1, 10.0f64, MAX_SPAN)
 }
 /// Turn the page when the playhead leaves the visible window.
 priv fn follow(mut s: Studio) {
-    if s.drag is .Some(_) { return }
+    if s.drag is .Some(_) || s.trim is .Some(_) { return }
     if s.head < s.left || s.head > s.left + s.span * 0.96 { s.left = std.num.max(s.head - s.span * 0.08, 0.0f64) }
 }
 
@@ -323,7 +511,7 @@ priv fn refresh(mut s: Studio) needs { Audio } {
     }
     for i in 0..Audio.count(0) {
         let c = Clip {
-            sample: Audio.info(i, 1).to_u64(), start: Audio.info(i, 0), length: Audio.info(i, 3)
+            sample: Audio.info(i, 1).to_u64(), start: Audio.info(i, 0), length: Audio.info(i, 3), from: Audio.info(i, 6)
             lane: Audio.info(i, 5).to_u64(), mute: Audio.info(i, 2) > 0.0
         }
         s.end = std.num.max(s.end, c.start + c.length)
@@ -335,22 +523,51 @@ priv fn refresh(mut s: Studio) needs { Audio } {
     if s.sel is .Some(i) && i >= s.clips.len() { s.sel = .None }
 }
 
+/// Room for text from audio.m.
+priv fn blank(n: u64) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    for _ in 0..n { bytes.push(0) }
+    bytes
+}
 priv fn list_inputs(mut s: Studio) needs { Audio } {
     s.inputs.clear()
     for i in 0..Audio.inputs() {
-        let bytes: Vec<u8> = []
-        for _ in 0..256u64 { bytes.push(0) }
+        let bytes = blank(256)
         let n = Audio.input_name(i, mut bytes.items.slice_mut(0, 256))
         s.inputs.push(std.text.from_utf8_lossy(bytes.view_of()[0..n]))
     }
     s.input = Audio.input()
+    s.from_koala = Audio.from_koala() == 1
+    s.koala_found = Audio.koala_found() == 1
+}
+
+/// Catch up with Koala, which opens, closes and crashes in its own time.
+priv fn see_koala(mut s: Studio, now: u64, bad: bool) {
+    if now == s.koala { return }
+    s.koala = now
+    if now == KOALA_ON { if s.error == 10 || s.error == 12 || s.error == 13 { s.error = 0 } }
+    if now == KOALA_NOT_OPENED { s.error = 12 }
+    if now == KOALA_CRASHED { s.error = 13 }
+    if now == KOALA_ON && bad { s.error = 14 }
+}
+priv fn watch_koala(mut s: Studio, mut cmds: ui.Cmds<Msg>) needs { Audio } {
+    see_koala(mut s, Audio.koala(), Audio.koala_bad() == 1)
+    if s.watching || (s.koala != KOALA_OPENING && s.koala != KOALA_ON) { return }
+    s.watching = true
+    cmds.after(std.time.millis(250), .KoalaTick)
+}
+priv fn show_koala(mut s: Studio, mut cmds: ui.Cmds<Msg>) needs { Audio } {
+    Audio.koala_show()
+    watch_koala(mut s, mut cmds)
 }
 
 priv fn select_day(mut s: Studio, day: u64) needs { Audio } {
-    s = Studio { day, snap: s.snap }
+    s = Studio { day, snap: s.snap, koala: s.koala, watching: s.watching, agents: s.agents }
     list_inputs(mut s)
     s.error = Audio.open(day)
-    if s.error == 0 { refresh(mut s) } else { list_days(mut s) }
+    if s.error == 0 { refresh(mut s); if Audio.koala_bad() == 1 { s.error = 14 } } else { list_days(mut s) }
+    s.bpm = Audio.tempo(0)
+    s.beats = Audio.tempo(1).to_u64()
     s.loop_a = Audio.loop_info(0)
     s.loop_b = Audio.loop_info(1)
     s.loop_on = Audio.loop_info(2) > 0.0
@@ -380,17 +597,26 @@ priv fn start(mut s: Studio, record: bool, mut cmds: ui.Cmds<Msg>) needs { Audio
     s.recording = s.playing && record
     s.epoch += 1
     if s.error == 8 { list_inputs(mut s) }
-    if record { s.menu = false; s.choosing = false; loop_cancel(mut s); s.drag = .None; s.scrub = false; s.sel = .None }
+    // Koala was closed, and is opening now.
+    if s.error == 10 { watch_koala(mut s, mut cmds) }
+    if record { s.menu = false; s.choosing = false; loop_cancel(mut s); s.drag = .None; s.trim = .None; s.scrub = false; s.sel = .None }
     if s.playing || s.pending { cmds.after(std.time.millis(33), .Tick(s.epoch)) }
 }
 
 /// Change the arrangement, picking playback back up where it was.
 priv fn edit(mut s: Studio, op: u64, i: u64, at: f64, lane: u64, mut cmds: ui.Cmds<Msg>) needs { Audio } {
+    change(mut s, op, i, at, lane, 0.0, 0.0, mut cmds)
+}
+priv fn crop(mut s: Studio, i: u64, start: f64, from: f64, length: f64, mut cmds: ui.Cmds<Msg>) needs { Audio } {
+    change(mut s, 7, i, start, 0, from, length, mut cmds)
+}
+priv fn change(mut s: Studio, op: u64, i: u64, at: f64, lane: u64, from: f64, length: f64, mut cmds: ui.Cmds<Msg>) needs { Audio } {
+    s.trim = .None
     if s.recording || s.pending { return }
     let resume = s.playing
     let origin = s.origin
     stop(mut s)
-    s.error = Audio.edit(op, i, at, lane)
+    s.error = Audio.edit(op, i, at, lane, from, length)
     refresh(mut s)
     if resume && can_resume(s) {
         start(mut s, false, mut cmds)
@@ -412,9 +638,85 @@ priv fn set_loop(mut s: Studio, on: bool, mut cmds: ui.Cmds<Msg>) needs { Audio 
     }
 }
 
+priv fn set_tempo(mut s: Studio, bpm: f64) needs { Audio } {
+    s.bpm = std.num.clamp(bpm, MIN_BPM, MAX_BPM)
+    s.error = Audio.set_tempo(s.bpm, s.beats)
+}
+
+/// Why an agent must wait: 1 recording, 2 something held by the pointer, 3 exporting.
+priv fn busy(s: Studio) -> u64 {
+    if s.recording || s.pending { 1 }
+    else if s.drag is .Some(_) || s.trim is .Some(_) || s.loop_drag is .Some(_) || s.scrub { 2 }
+    else if s.exporting > 0 { 3 }
+    else { 0 }
+}
+/// Carry out what agents have asked for, as if it had been done with the controls.
+priv fn answer_agents(mut s: Studio, mut cmds: ui.Cmds<Msg>) needs { Audio } {
+    while true {
+        let sel = s.sel ?? s.clips.len()
+        let call = Audio.agent_next(busy(s), day_status(s, s.day), sel, s.head)
+        if call == NO_CALL { return }
+        // Clips change places in the list, so hold on to the selected one by its number.
+        let held: Option<u64> = if sel < s.clips.len() { .Some(Audio.info(sel, 8).to_u64()) } else { .None }
+        match call {
+            REARRANGE => {
+                let resume = s.playing
+                let origin = s.origin
+                stop(mut s)
+                s.error = Audio.agent_apply()
+                keep_up(mut s, held)
+                Audio.agent_done(s.error)
+                if resume && can_resume(s) {
+                    start(mut s, false, mut cmds)
+                    s.origin = origin
+                }
+            }
+            CATCH_UP => {
+                keep_up(mut s, held)
+                s.bpm = Audio.tempo(0)
+                s.beats = Audio.tempo(1).to_u64()
+                Audio.agent_done(0)
+            }
+            CALL_LOOP => {
+                s.loop_a = Audio.agent_number(0)
+                s.loop_b = Audio.agent_number(1)
+                set_loop(mut s, Audio.agent_number(2) > 0.0, mut cmds)
+                Audio.agent_done(s.error)
+            }
+            CALL_PLAY => {
+                stop(mut s)
+                s.head = Audio.agent_number(0)
+                start(mut s, false, mut cmds)
+                follow(mut s)
+                Audio.agent_done(s.error)
+            }
+            CALL_STOP => { stop(mut s); Audio.agent_done(s.error) }
+            _ => { continue }
+        }
+        let bytes = blank(200)
+        let n = Audio.agent_did(mut bytes.items.slice_mut(0, 200))
+        s.agent_did = std.text.from_utf8_lossy(bytes.view_of()[0..n])
+        s.copied = false
+    }
+}
+priv fn keep_up(mut s: Studio, held: Option<u64>) needs { Audio } {
+    refresh(mut s)
+    if held is .Some(id) {
+        let i = Audio.find(id)
+        s.sel = if i < s.clips.len() { .Some(i) } else { .None }
+    }
+}
+
 priv fn on(mut s: Studio, msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Audio } {
     // The app may be left open past midnight.
     s.today = Audio.today()
+    if msg is .KoalaTick {
+        s.watching = false
+        watch_koala(mut s, mut cmds)
+        return
+    }
+    if msg is .Agent { answer_agents(mut s, mut cmds); return }
+    if !(msg is .Tick(_)) && !(msg is .Hover(_)) { s.agent_did = ""; s.copied = false }
     if s.error == 1 && !s.playing {
         if msg is .Day(day) { select_day(mut s, day) }
         return
@@ -422,10 +724,17 @@ priv fn on(mut s: Studio, msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Audio } {
     // Typing a file name must not work the app behind the save panel.
     if s.exporting > 0 && !(msg is .Exporting) { return }
     if s.exported && !(msg is .Hover(_)) { s.exported = false }
+    // Doing anything else accepts the tempo being typed. Escape does not.
+    if s.typing is .Some(typed) && !(msg is .Type(_)) && !(msg is .TypeBack) && !(msg is .Tick(_)) && !(msg is .Hover(_)) {
+        s.typing = .None
+        if msg is .Cancel { return }
+        if typed_tempo(typed) is .Some(bpm) { set_tempo(mut s, bpm) }
+    }
     match msg {
         .Day(day) => {
             if day == s.day { return }
             stop(mut s)
+            if s.error != 1 && Audio.koala_keep() == 1 { s.error = 11; return }
             if s.error != 1 {
                 let epoch = s.epoch
                 select_day(mut s, day)
@@ -441,12 +750,13 @@ priv fn on(mut s: Studio, msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Audio } {
             if s.recording || s.pending { stop(mut s) }
             else { stop(mut s); start(mut s, true, mut cmds) }
         }
-        .Scrub(t) => {
+        .Scrub { t, free } => {
             if s.recording || s.pending { return }
             if !s.scrub { s.resume = s.playing; stop(mut s) }
             s.scrub = true
             s.sel = .None
-            s.head = std.num.max(t, 0.0f64)
+            let at = std.num.max(t, 0.0f64)
+            s.head = if s.snap && !free { snapped(s, at, 0.0, .None) } else { at }
         }
         .ScrubEnd => {
             s.scrub = false
@@ -495,13 +805,13 @@ priv fn on(mut s: Studio, msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Audio } {
         .Mute(lane) => {
             // Muting reaches the running players, so playback does not restart.
             if s.recording { return }
-            s.error = Audio.edit(2, 0, 0.0, lane)
+            s.error = Audio.edit(2, 0, 0.0, lane, 0.0, 0.0)
             refresh(mut s)
         }
         .MuteSel => {
             if s.recording { return }
             if s.sel is .Some(i) {
-                s.error = Audio.edit(2, 0, 0.0, s.clips[i].lane)
+                s.error = Audio.edit(2, 0, 0.0, s.clips[i].lane, 0.0, 0.0)
                 refresh(mut s)
             }
         }
@@ -518,7 +828,7 @@ priv fn on(mut s: Studio, msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Audio } {
             s.drag = .Some(Drag { from_bin: true, i: sample, length: s.samples[sample].length, x, y })
         }
         .Drag(p) => carry(mut s, p)
-        .Cancel => { s.menu = false; loop_cancel(mut s); s.drag = .None; s.sel = .None; if s.scrub { s.scrub = false; s.resume = false } }
+        .Cancel => { s.menu = false; s.agent_menu = false; loop_cancel(mut s); s.drag = .None; s.trim = .None; s.sel = .None; if s.scrub { s.scrub = false; s.resume = false } }
         .Drop => {
             let .Some(d) = s.drag else { return }
             s.drag = .None
@@ -529,6 +839,31 @@ priv fn on(mut s: Studio, msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Audio } {
             } else if d.i < s.clips.len() && (s.clips[d.i].start != d.at || s.clips[d.i].lane != d.lane) {
                 edit(mut s, 3, d.i, d.at, d.lane, mut cmds)
             }
+        }
+        .TrimGrab { clip, end, at } => {
+            if s.recording || s.pending || clip >= s.clips.len() { return }
+            trim_grab(mut s, clip, end, at)
+        }
+        .TrimMove(p) => trim_move(mut s, p)
+        .TrimDrop => {
+            let .Some(d) = s.trim else { return }
+            s.trim = .None
+            if d.moved { crop(mut s, d.i, d.start, d.from, d.length, mut cmds) }
+        }
+        .Split => {
+            if s.recording || s.pending || !can_split(s) { return }
+            s.drag = .None
+            let at = s.head
+            // Past the last clip means every clip under the playhead.
+            let i = if s.sel is .Some(k) { k } else { s.clips.len() }
+            edit(mut s, 6, i, at, 0, mut cmds)
+            if s.sel is .Some(_) { s.sel = .Some(s.clips.len() - 1) }
+        }
+        .Crop => {
+            if s.recording || s.pending { return }
+            let (.Some(i), .Some(c)) = (s.sel, cropped(s)) else { return }
+            s.drag = .None
+            crop(mut s, i, c.start, c.from, c.length, mut cmds)
         }
         .Delete => {
             if s.recording || s.pending { return }
@@ -541,7 +876,7 @@ priv fn on(mut s: Studio, msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Audio } {
             if s.recording || s.pending { return }
             let .Some(i) = s.sel else { return }
             let c = s.clips[i]
-            edit(mut s, 0, c.sample, c.start + c.length, c.lane, mut cmds)
+            edit(mut s, 5, i, c.start + c.length, c.lane, mut cmds)
             s.sel = .Some(s.clips.len() - 1)
         }
         .Undo => {
@@ -553,7 +888,7 @@ priv fn on(mut s: Studio, msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Audio } {
         .Nudge(way) => {
             let .Some(i) = s.sel else { return }
             let c = s.clips[i]
-            edit(mut s, 3, i, std.num.max(c.start + way * tick_step(s.span) / 5.0, 0.0f64), c.lane, mut cmds)
+            edit(mut s, 3, i, std.num.max(c.start + way * sixteenths(s, grid_unit(s)), 0.0f64), c.lane, mut cmds)
         }
         .LoopGrab { grip, at } => {
             if s.recording || s.pending { return }
@@ -579,6 +914,27 @@ priv fn on(mut s: Studio, msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Audio } {
             loop_cancel(mut s)
             loop_around(mut s)
             set_loop(mut s, true, mut cmds)
+        }
+        .Tempo(bpm) => set_tempo(mut s, bpm)
+        .Beats => {
+            s.beats = if s.beats >= 7 { 2 } else { s.beats + 1 }
+            let bpm = s.bpm
+            set_tempo(mut s, bpm)
+        }
+        .Type(ch) => {
+            // 0 begins, with nothing typed yet.
+            if s.recording || s.pending { return }
+            let typed = s.typing ?? 0
+            if ch == 0 { s.typing = .Some(0) }
+            else if typed < (1u64 << 32) { s.typing = .Some((typed << 8) | ch) }
+        }
+        .TypeBack => { if s.typing is .Some(typed) { s.typing = .Some(typed >> 8) } }
+        .TypeDone => {}
+        .Pinch { x, w } => {
+            let spread = Audio.pinch(0)
+            let along = std.num.clamp((Audio.pinch(1) - x.to_f64()) / w.to_f64(), 0.0f64, 1.0f64)
+            let at = s.left + along * s.span
+            zoom(mut s, 1.0 / spread, at)
         }
         .Snap => { s.snap = !s.snap }
         .Fit => fit(mut s)
@@ -606,6 +962,20 @@ priv fn on(mut s: Studio, msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Audio } {
             list_inputs(mut s)
             s.menu = false
             s.error = 0
+            if s.from_koala { show_koala(mut s, mut cmds) }
+        }
+        .Koala => show_koala(mut s, mut cmds)
+        .KoalaTick => {}
+        .Agent => {}
+        .AgentMenu => { s.agent_menu = !s.agent_menu }
+        .Agents(want) => {
+            s.agents = Audio.agents(if want { 1 } else { 0 })
+            if s.agents == AGENTS_BLOCKED { s.agent_menu = false; s.error = 15 } else if s.error == 15 { s.error = 0 }
+        }
+        .CopyAgent(what) => {
+            Audio.agent_copy(what)
+            s.agent_menu = false
+            s.copied = true
         }
         .Folder => Audio.reveal()
         .Export => {
@@ -613,6 +983,7 @@ priv fn on(mut s: Studio, msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Audio } {
             stop(mut s)
             loop_cancel(mut s)
             s.drag = .None
+            s.trim = .None
             s.scrub = false
             Audio.export()
             s.exporting = 1
@@ -636,11 +1007,16 @@ pub fn main() -> u8 {
         defer app.close()
         // Without the font, text falls back to the system face.
         if Audio.load_font() == 1 { app.font(FACE, "Departure Mono") }
+        Audio.watch_pinch()
+        let bell = Audio.agent_bell().to_i32()
+        state.agents = Audio.agents(2)
+        if state.agents == AGENTS_BLOCKED { state.error = 15 }
         while app.next(mut state,
-            { _, mut shell => shell.window(ui.app.MAIN, "jamjamjam", 1240.0, 780.0) },
+            { _, mut shell => shell.window(ui.app.MAIN, "jamjamjam", 1240.0, 780.0); shell.fd(bell, .Agent) },
             { _, s, mut v => draw(s, mut v) },
             { mut s, move msg, mut cmds => on(mut s, msg, mut cmds) }) {}
         let _ = Audio.stop()
+        let _ = Audio.koala_off()
         0
     }
 }

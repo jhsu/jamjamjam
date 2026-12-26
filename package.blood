@@ -9,9 +9,9 @@ Package {
     ffi: .Some { value: Ffi {
         symbols: ["jam_*"]
         macos: Link {
-            c_sources: ["audio.m"]
+            c_sources: ["audio.m", "server.m"]
             c_flags: ["-fobjc-arc"]
-            frameworks: ["AVFoundation", "Foundation", "AudioToolbox", "CoreAudio", "CoreText", "UniformTypeIdentifiers"]
+            frameworks: ["AVFoundation", "Foundation", "AudioToolbox", "CoreAudio", "CoreAudioKit", "CoreText", "UniformTypeIdentifiers"]
         }
     } }
 }

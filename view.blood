@@ -331,6 +331,14 @@ priv fn hit(s: Studio, g: Grid, x: f32, y: f32) -> Option<u64> {
     .None
 }
 
+/// Whether a point in a clip is on its start (false) or its end (true). Tiny clips can only be moved.
+priv fn edge_at(s: Studio, g: Grid, i: u64, x: f32) -> Option<bool> {
+    let x0 = x_of(s, g, s.clips[i].start)
+    let x1 = x_of(s, g, s.clips[i].start + s.clips[i].length)
+    let edge = std.num.min(7.0f32, (x1 - x0) / 4.0)
+    if x1 - x0 < 16.0 { .None } else if x <= x0 + edge { .Some(false) } else if x >= x1 - edge { .Some(true) } else { .None }
+}
+
 /// What part of the loop region a point in the strip would pick up.
 priv fn grip_at(s: Studio, g: Grid, x: f32) -> Grip {
     if s.loop_b <= s.loop_a { return .New }
@@ -349,17 +357,21 @@ priv fn point(s: Studio, g: Grid, move e: ui.InputEvent) -> ui.Reply<Msg> {
     match e.kind {
         .Down { button: .Left, .. } => {
             if e.y < STRIP { return .Send(.LoopGrab { grip: grip_at(s, g, e.x), at: p }) }
-            if hit(s, g, e.x, e.y) is .Some(i) { return .Send(.Grab { clip: i, at: p }) }
-            .Send(.Scrub(p.t))
+            if hit(s, g, e.x, e.y) is .Some(i) {
+                if edge_at(s, g, i, e.x) is .Some(end) { return .Send(.TrimGrab { clip: i, end, at: p }) }
+                return .Send(.Grab { clip: i, at: p })
+            }
+            .Send(.Scrub { t: p.t, free: p.free })
         }
         .Move => {
             if s.drag is .Some(_) { return .Send(.Drag(p)) }
+            if s.trim is .Some(_) { return .Send(.TrimMove(p)) }
             if s.loop_drag is .Some(_) { return .Send(.LoopMove(p)) }
-            if s.scrub { return .Send(.Scrub(p.t)) }
+            if s.scrub { return .Send(.Scrub { t: p.t, free: p.free }) }
             let over = hit(s, g, e.x, e.y)
             if over == s.hover { .Take } else { .Send(.Hover(over)) }
         }
-        .Up { button: .Left } => if s.drag is .Some(_) { .Send(.Drop) } else if s.loop_drag is .Some(_) { .Send(.LoopDrop) } else if s.scrub { .Send(.ScrubEnd) } else { .Take }
+        .Up { button: .Left } => if s.drag is .Some(_) { .Send(.Drop) } else if s.trim is .Some(_) { .Send(.TrimDrop) } else if s.loop_drag is .Some(_) { .Send(.LoopDrop) } else if s.scrub { .Send(.ScrubEnd) } else { .Take }
         .Cancel => .Send(.Cancel)
         .Leave => if s.hover is .Some(_) { .Send(.Hover(.None)) } else { .Take }
         .Wheel { dx, dy, .. } => {
@@ -432,15 +444,27 @@ priv fn clip(s: Studio, mut v: ui.View<Msg>, g: Grid, id: str, c: Clip, selected
                     text(mut v, "len", clock(if lifted { c.start } else { c.length }), BG)
                 }
             }
+            // The part of the sample in view, as fractions of all of it.
             let whole = full1 - full0
-            wave(mut v, sample, (x0 - full0) / whole, (x1 - full0) / whole, w, h - 17.0, color)
+            let from = (c.from / sample.length).to_f32()
+            let share = (c.length / sample.length).to_f32()
+            wave(mut v, sample, from + share * (x0 - full0) / whole, from + share * (x1 - full0) / whole, w, h - 17.0, color)
+        }
+    }
+    // Handles for cropping, on the ends in view.
+    if (hover || selected) && !lifted && full1 - full0 >= 16.0 {
+        v.row("$id-ends", at(x0, RULER + (c.lane - g.top).to_f32() * LANE + 5.0)) { mut v =>
+            v.canvas("ends", ui.Size { w, h }) { mut c, _ =>
+                if full0 >= 0.0 { block(mut c, 0.0, h / 2.0 - 8.0, 5.0, 24.0, rgb(PAPER)) }
+                if full1 <= g.w { block(mut c, w - 5.0, h / 2.0 - 8.0, 5.0, 24.0, rgb(PAPER)) }
+            }
         }
     }
 }
 
-priv fn stamp(t: f64, step: f64) -> str {
+priv fn stamp(t: f64) -> str {
     let n = t.to_u64()
-    if step < 1.0 { "${n / 60}:${two(n % 60)}.${(t * 10.0 + 0.5).to_u64() % 10}" } else { "${n / 60}:${two(n % 60)}" }
+    "${n / 60}:${two(n % 60)}"
 }
 
 priv fn loop_region(s: Studio, mut v: ui.View<Msg>, g: Grid) {
@@ -495,13 +519,14 @@ priv fn playhead(s: Studio, mut v: ui.View<Msg>, g: Grid) {
             block(mut c, 0.0, STRIP, 6.0, 6.0, rgb(PAPER))
         }
     }
-    if x < g.w - 44.0 {
-        v.row("flag", at(x + 5.0, STRIP + 3.0)) { mut v => tag(mut v, "now", if s.recording { "REC" } else { "NOW" }, if s.recording { RED } else { GREEN }) }
+    if x < g.w - 60.0 {
+        v.row("flag", at(x + 5.0, STRIP + 3.0)) { mut v => tag(mut v, "now", if s.recording { "REC ${bar_beat(s, s.head)}" } else { bar_beat(s, s.head) }, if s.recording { RED } else { GREEN }) }
     }
 }
 
 priv fn timeline(s: Studio, mut v: ui.View<Msg>, g: Grid) {
-    let step = tick_step(s.span)
+    let unit = grid_unit(s)
+    let label = label_unit(s)
     v.stack("grid", ui.Box { w: .Fixed(g.w), h: .Fixed(g.h) }) { mut v =>
         v.col("lanes", ui.Box { pad: ui.Insets { top: RULER } }) { mut v =>
             for r in 0..g.rows {
@@ -515,23 +540,26 @@ priv fn timeline(s: Studio, mut v: ui.View<Msg>, g: Grid) {
             }
         }
         v.canvas("rules", ui.Size { w: g.w, h: g.h }) { mut c, _ =>
-            let k = (s.left / step * 5.0).to_u64()
+            let k = (s.left / sixteenths(s, unit)).to_u64()
             let foot = std.num.min(RULER + LANE * (s.lanes + 1 - g.top).to_f32(), g.h)
             block(mut c, 0.0, RULER - 1.0, g.w, 1.0, rgb(DIM))
-            for j in k..(k + 60) {
-                let x = x_of(s, g, j.to_f64() * step / 5.0)
+            for j in k..(k + 67) {
+                let n = j * unit
+                let x = x_of(s, g, sixteenths(s, n))
                 if x < 0.0 || x > g.w { continue }
-                let major = j % 5 == 0
-                line(mut c, x, if major { RULER - 8.0 } else { RULER - 4.0 }, RULER, 1.0, rgb(DIM))
-                if major { line(mut c, x, RULER, foot, 1.0, ui.Color.from_rgb(LINE, 0.55)) }
+                // Bars stand out from beats, and beats from what divides them.
+                let (tick, ink) = if n % (4 * s.beats) == 0 { (10.0f32, ui.Color.from_rgb(FAINT, 0.9)) } else if n % 4 == 0 { (6.0f32, ui.Color.from_rgb(LINE, 0.55)) } else { (3.0f32, ui.Color.from_rgb(LINE, 0.25)) }
+                line(mut c, x, RULER - tick, RULER, 1.0, rgb(DIM))
+                line(mut c, x, RULER, foot, 1.0, ink)
             }
         }
-        let first = (s.left / step).to_u64()
+        let first = (s.left / sixteenths(s, label)).to_u64()
         for j in 0..12u64 {
-            let t = (first + j).to_f64() * step
+            let n = (first + j) * label
+            let t = sixteenths(s, n)
             let x = x_of(s, g, t)
             if x < 0.0 || x > g.w - 36.0 { continue }
-            v.row("tick$j", at(x + 3.0, STRIP + 4.0)) { mut v => text(mut v, "t", stamp(t, step), DIM) }
+            v.row("tick$j", at(x + 3.0, STRIP + 4.0)) { mut v => text(mut v, "t", if label == 4 { bar_beat(s, t) } else { "${n / (4 * s.beats) + 1}" }, DIM) }
         }
 
         loop_region(s, mut v, g)
@@ -540,7 +568,8 @@ priv fn timeline(s: Studio, mut v: ui.View<Msg>, g: Grid) {
         let held: Option<Drag> = if s.drag is .Some(d) && d.moved { .Some(d) } else { .None }
         for i in 0..s.clips.len() {
             if held is .Some(d) && !d.from_bin && d.i == i { continue }
-            clip(s, mut v, g, "clip$i", s.clips[i], s.sel is .Some(k) && k == i, s.hover is .Some(k) && k == i, false)
+            let c = if s.trim is .Some(d) && d.i == i { Clip { start: d.start, from: d.from, length: d.length, ..s.clips[i] } } else { s.clips[i] }
+            clip(s, mut v, g, "clip$i", c, s.sel is .Some(k) && k == i, s.hover is .Some(k) && k == i, false)
         }
         if s.recording {
             let x0 = std.num.max(x_of(s, g, s.origin), 0.0f32)
@@ -556,7 +585,7 @@ priv fn timeline(s: Studio, mut v: ui.View<Msg>, g: Grid) {
         if held is .Some(d) {
             if d.over || !d.from_bin {
                 let sample = if d.from_bin { d.i } else { s.clips[d.i].sample }
-                let c = Clip { sample, start: d.at, length: d.length, lane: d.lane, mute: !d.from_bin && s.clips[d.i].mute }
+                let c = Clip { sample, start: d.at, length: d.length, from: if d.from_bin { 0.0 } else { s.clips[d.i].from }, lane: d.lane, mute: !d.from_bin && s.clips[d.i].mute }
                 clip(s, mut v, g, "held", c, false, false, true)
             }
         }
@@ -572,8 +601,28 @@ priv fn timeline(s: Studio, mut v: ui.View<Msg>, g: Grid) {
     v.on_input { move e => point(s, g, move e) }
 }
 
+/// The day's tempo and bar length, in the corner beside the ruler they number.
+priv fn tempo(s: Studio, mut v: ui.View<Msg>) {
+    v.col("tempo", ui.Box { h: .Fixed(RULER), gap: 3.0, pad: ui.Insets { left: 18.0 } }) { mut v =>
+        v.row("bpm", ui.Box { h: .Fixed(22.0), align: .Center, gap: 3.0 }) { mut v =>
+            bracket(mut v, "slower", 20.0, "-", .Tempo(s.bpm - 1.0), s.bpm > MIN_BPM)
+            let typing = s.typing is .Some(_)
+            v.row("value", ui.Box { w: .Fixed(44.0), h: .Fixed(18.0), align: .Center, justify: .Center, style: live(mut v, if typing { BG } else { PAPER }, if typing { BG } else { PINK }, if typing { PINK } else { PAPER }) }) { mut v =>
+                v.on_click(.Type(0))
+                text(mut v, "n", if s.typing is .Some(typed) { "${typed_text(typed)}_" } else { tempo_text(s.bpm) }, if typing { PAPER } else { BG })
+            }
+            bracket(mut v, "faster", 20.0, "+", .Tempo(s.bpm + 1.0), s.bpm < MAX_BPM)
+        }
+        v.row("meter", ui.Box { h: .Fixed(22.0), align: .Center, gap: 8.0 }) { mut v =>
+            bracket(mut v, "beats", 40.0, "${s.beats}/4", .Beats, true)
+            text(mut v, "unit", "BPM", DIM)
+        }
+    }
+}
+
 priv fn labels(s: Studio, mut v: ui.View<Msg>, g: Grid) {
-    v.col("labels", ui.Box { w: .Fixed(LABEL), h: .Fixed(g.h), pad: ui.Insets { top: RULER } }) { mut v =>
+    v.col("labels", ui.Box { w: .Fixed(LABEL), h: .Fixed(g.h) }) { mut v =>
+        tempo(s, mut v)
         for r in 0..g.rows {
             let lane = g.top + r
             if lane > s.lanes { continue }
@@ -604,7 +653,7 @@ priv fn labels(s: Studio, mut v: ui.View<Msg>, g: Grid) {
 @derive(Copy) priv struct Deck { tight: bool, xport: f32, input: f32, mode: f32, view: f32, clip: f32 }
 priv fn deck_of(vw: f32) -> Deck {
     let room = vw - SIDE - 18.0 - GUTTER
-    let d = if room < 930.0 { Deck { tight: true, xport: 0.0, input: 126.0, mode: 110.0, view: 98.0, clip: 100.0 } }
+    let d = if room < 930.0 { Deck { tight: true, xport: 0.0, input: 126.0, mode: 110.0, view: 98.0, clip: 118.0 } }
         else { Deck { tight: false, xport: 0.0, input: 176.0, mode: 140.0, view: 148.0, clip: 146.0 } }
     Deck { xport: std.num.max(room - d.input - d.mode - d.view - d.clip - 32.0, 200.0f32), ..d }
 }
@@ -659,7 +708,7 @@ priv fn input_deck(s: Studio, mut v: ui.View<Msg>, d: Deck) {
         }
         // Peaks are spread out so that quiet playing still shows.
         meter(mut v, "level", w, 10.0, level, if hot { RED } else { GREEN })
-        let (word, ink) = if gone { ("UNPLUGGED", RED) } else if s.recording { ("LIVE", RED) } else { ("READY", GREEN) }
+        let (word, ink) = if gone { ("UNPLUGGED", RED) } else if s.recording { ("LIVE", RED) } else if s.from_koala && s.koala != KOALA_ON { if s.koala == KOALA_OPENING { ("OPENING", PINK) } else { ("KOALA IS OFF", DIM) } } else { ("READY", GREEN) }
         v.row("state", ui.Box { h: .Fixed(14.0), align: .Center, gap: 5.0 }) { mut v =>
             v.rect("lamp", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: surface(mut v, ink) })
             text(mut v, "word", word, ink)
@@ -681,8 +730,7 @@ priv fn mode_deck(s: Studio, mut v: ui.View<Msg>, d: Deck) {
 }
 
 priv fn view_deck(s: Studio, mut v: ui.View<Msg>, d: Deck) {
-    // Zoom around the playhead when it is in view, otherwise the middle.
-    let mid = if s.head >= s.left && s.head <= s.left + s.span { s.head } else { s.left + s.span / 2.0 }
+    let mid = zoom_point(s)
     let w = d.view - 14.0
     panel(mut v, "view", "VIEW", d.view, .Fixed(DECK - 14.0), 6.0) { mut v =>
         v.row("zoom", ui.Box { h: .Fixed(22.0), align: .Center }) { mut v =>
@@ -694,7 +742,7 @@ priv fn view_deck(s: Studio, mut v: ui.View<Msg>, d: Deck) {
             bracket(mut v, "in", 26.0, "+", .Zoom { by: 1.0 / 1.5, at: mid }, s.span > MIN_SPAN)
         }
         bracket(mut v, "fit", w, if d.tight { "FIT" } else { "FIT DAY" }, .Fit, true)
-        text(mut v, "range", "${stamp(s.left, 1.0)} > ${stamp(s.left + s.span, 1.0)}", DIM)
+        text(mut v, "range", "${stamp(s.left)} > ${stamp(s.left + s.span)}", DIM)
     }
 }
 
@@ -709,11 +757,16 @@ priv fn clip_deck(s: Studio, mut v: ui.View<Msg>, d: Deck) {
                 if !d.tight { text(mut v, "at", clock(if s.drag is .Some(g) && g.moved { g.at } else { c.start }), PAPER) }
             } else { text(mut v, "none", "NONE", FAINT) }
         }
-        v.row("act", ui.Box { gap: 6.0 }) { mut v =>
-            bracket(mut v, "copy", (w - 6.0) / 2.0, if d.tight { "DUP" } else { "DUP ⌘D" }, .Duplicate, any)
-            bracket(mut v, "delete", (w - 6.0) / 2.0, "DEL", .Delete, any)
+        v.row("cut", ui.Box { gap: 6.0 }) { mut v =>
+            bracket(mut v, "split", (w - 6.0) / 2.0, if d.tight { "SPLIT" } else { "SPLIT S" }, .Split, !s.recording && can_split(s))
+            bracket(mut v, "crop", (w - 6.0) / 2.0, if d.tight { "CROP" } else { "CROP C" }, .Crop, !s.recording && cropped(s) is .Some(_))
         }
-        bracket(mut v, "undo", w, if d.tight { "UNDO" } else { "UNDO ⌘Z" }, .Undo, s.can_undo && !s.recording)
+        let third = (w - 16.0) / 3.0
+        v.row("act", ui.Box { gap: 4.0 }) { mut v =>
+            bracket(mut v, "copy", third, "DUP", .Duplicate, any)
+            bracket(mut v, "delete", third, "DEL", .Delete, any)
+            bracket(mut v, "undo", third + 8.0, "UNDO", .Undo, s.can_undo && !s.recording)
+        }
     }
 }
 
@@ -770,6 +823,19 @@ priv fn input_menu(s: Studio, mut v: ui.View<Msg>) {
 priv const STATUS_W: f32 = 138.0
 priv const EXPORT_W: f32 = 84.0
 
+priv const AGENT_W: f32 = 74.0
+
+priv fn agent_menu(s: Studio, mut v: ui.View<Msg>) {
+    let on = s.agents == AGENTS_ON
+    let choices: Vec<Choice> = [Choice { icon: "", color: PAPER, label: if on { "AGENTS CAN CONNECT" } else { "LET AGENTS CONNECT" }, on, msg: .Agents(!on) }]
+    if on {
+        choices.push(Choice { icon: "", color: PAPER, label: "COPY CLAUDE CODE COMMAND", on: false, msg: .CopyAgent(1) })
+        choices.push(Choice { icon: "", color: PAPER, label: "COPY MCP ADDRESS", on: false, msg: .CopyAgent(0) })
+    }
+    let koala = if s.koala_found || s.koala == KOALA_ON { 82.0f32 } else { 0.0 }
+    menu(mut v, v.width() - GUTTER - EXPORT_W - STATUS_W - 16.0 - koala - AGENT_W, 44.0, 236.0, "AGENTS / MCP", .AgentMenu, choices)
+}
+
 priv fn status_menu(s: Studio, mut v: ui.View<Msg>) {
     let dated = dated_status(s.day, s.today, has_takes(s, s.day))
     let now = chosen_status(s, s.day)
@@ -783,13 +849,29 @@ priv fn status_menu(s: Studio, mut v: ui.View<Msg>) {
 
 // --- Heading and footer ---
 
+/// A button with a light on it.
+priv fn lamp(mut v: ui.View<Msg>, id: str, label: str, msg: Msg, light: u32, on: bool) {
+    v.row(id, ui.Box { w: .Fixed(AGENT_W), h: .Fixed(24.0), align: .Center, justify: .Center, gap: 7.0, style: live(mut v, BG, TILE, if on { GREEN } else { DIM }) }) { mut v =>
+        v.on_click(msg)
+        v.rect("lamp", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: surface(mut v, light) })
+        text(mut v, "name", label, PAPER)
+    }
+}
+
 priv fn heading(s: Studio, mut v: ui.View<Msg>) {
     v.row("heading", ui.Box { h: .Fixed(HEAD), align: .Center, gap: 8.0, pad: ui.Insets { left: 18.0, right: GUTTER } }) { mut v =>
         v.row("day", ui.Box { w: .Fixed(36.0), h: .Fixed(24.0), align: .Center, justify: .Center, style: surface(mut v, PAPER) }) { mut v =>
             big(mut v, "n", two(s.day), BG)
         }
-        big(mut v, "name", "${NAMES[weekday(s.day)]}, JANUARY ${s.day}", PAPER)
+        // Short of room, the weekday gives way.
+        let name = if deck_of(v.width()).tight { WEEK[weekday(s.day)] } else { NAMES[weekday(s.day)] }
+        big(mut v, "name", "$name, JANUARY ${s.day}", PAPER)
         v.space()
+        lamp(mut v, "agent", "AGENT", .AgentMenu, if s.agents == AGENTS_ON { GREEN } else if s.agents == AGENTS_BLOCKED { RED } else { LINE }, s.agents == AGENTS_ON)
+        if s.koala_found || s.koala == KOALA_ON {
+            let on = s.koala == KOALA_ON
+            lamp(mut v, "koala", "KOALA", .Koala, if on { GREEN } else if s.koala == KOALA_OPENING { PINK } else { LINE }, on)
+        }
         let now = day_status(s, s.day)
         v.row("status", ui.Box { w: .Fixed(STATUS_W), h: .Fixed(24.0), align: .Center, gap: 7.0, pad: ui.Insets.xy(8.0, 0.0), style: live(mut v, if s.choosing { TILE } else { BG }, TILE, STATUS_INK[now]) }) { mut v =>
             v.on_click(.Statuses)
@@ -813,18 +895,28 @@ priv fn notice(s: Studio) -> str {
         1 => "Cannot read or save this session. Check your Music folder permissions."
         2 => "Waiting for microphone access…"
         3 => "Allow microphone access in System Settings → Privacy & Security."
-        4 => "Recording failed. Check your microphone and available disk space."
+        4 => "Recording failed. Check the input and available disk space."
         5 => "Playback failed. Check the WAV files and your audio output."
         6 => "Open jamjamjam.app to enable microphone recording."
         7 => "The input was disconnected. The take up to that point is saved."
         8 => "The chosen input is not connected. Plug it in or pick another."
         9 => "Export failed. Check the available disk space and this day's WAV files."
+        10 => "Koala is opening. Press R again once it is ready."
+        11 => "Could not save this day's Koala song. Check the available disk space."
+        12 => "Koala could not be opened."
+        13 => "Koala stopped working. Click KOALA to reopen it with the last saved song."
+        14 => "This day's Koala song cannot be read. Changes in Koala will not be saved."
+        15 => "Agents cannot connect. Something else, perhaps another jamjamjam, is using the port."
         _ => if s.recording { if s.loop_on { "Recording straight through, without looping. Press R to finish." } else { "Recording. Press R to finish and return to the start of this take." } }
             else if s.exporting == 1 { "Choose where to save January ${s.day}." }
             else if s.exporting == 2 { "Exporting January ${s.day}…" }
             else if s.exported { "January ${s.day} exported." }
+            else if s.typing is .Some(_) { "Type a tempo from 20 to 300, then press Enter." }
             else if s.drag is .Some(d) && d.moved { "Drop on any layer. Hold ⌘ to place freely." }
+            else if s.trim is .Some(d) && d.moved { "Cropped to ${clock(d.length)}. Hold ⌘ to place freely." }
             else if s.loop_drag is .Some(d) && d.moved { "Loop ${clock(s.loop_a)} to ${clock(s.loop_b)}. Hold ⌘ to place freely." }
+            else if s.agent_did != "" { ui.tokens.fit(s.agent_did, 100, .Right) }
+            else if s.copied { "Copied. Paste it where you set up your agent." }
             else { "" }
     }
 }
@@ -840,10 +932,13 @@ priv fn footer(s: Studio, mut v: ui.View<Msg>) {
     v.row("foot", ui.Box { h: .Fixed(FOOT), align: .Center, gap: 12.0, pad: ui.Insets { left: 18.0 } }) { mut v =>
         let words = notice(s)
         if words != "" {
-            if s.error > 0 { tag(mut v, "err", if s.error == 2 { "MIC" } else { "ERR" }, RED) }
-            text(mut v, "notice", words, if s.error > 0 { RED } else { PAPER })
+            if s.error > 0 { tag(mut v, "err", if s.error == 2 { "MIC" } else if s.error == 10 { "WAIT" } else { "ERR" }, if s.error == 10 { PINK } else { RED }) }
+            else if s.agent_did != "" { tag(mut v, "agent", "AGENT", GREEN) }
+            text(mut v, "notice", words, if s.error > 0 && s.error != 10 { RED } else { PAPER })
         } else if s.sel is .Some(_) {
             hint(mut v, "← →", "NUDGE", BLUE)
+            hint(mut v, "S", "SPLIT", RED)
+            hint(mut v, "C", "CROP", PINK)
             hint(mut v, "⇧L", "LOOP CLIP", GREEN)
             hint(mut v, "⌘D", "COPY", PINK)
             hint(mut v, "M", "MUTE", BLUE)
@@ -855,19 +950,37 @@ priv fn footer(s: Studio, mut v: ui.View<Msg>) {
             hint(mut v, "HOME", "REWIND", BLUE)
             hint(mut v, "L", "LOOP", PINK)
             hint(mut v, "⌘E", "EXPORT", BLUE)
-            hint(mut v, "⌘SCROLL", "ZOOM", GREEN)
+            hint(mut v, "⌃+ ⌃-", "ZOOM", GREEN)
         }
     }
 }
 
-priv fn keys(mut v: ui.View<Msg>) {
+priv fn keys(s: Studio, mut v: ui.View<Msg>, g: Grid) {
+    if s.typing is .Some(_) {
+        for ch in 48..58u32 { v.key(.Char { ch }, ui.Mods {}, .Type(ch.to_u64())) }
+        v.key(.Char { ch: 46 }, ui.Mods {}, .Type(46))
+        v.key(.Backspace, ui.Mods {}, .TypeBack)
+        v.key(.Enter, ui.Mods {}, .TypeDone)
+        v.key(.Escape, ui.Mods {}, .Cancel)
+        return
+    }
     let cmd = ui.Mods { cmd: true }
+    let mid = zoom_point(s)
+    // + shares its key with =, and has one of its own on a number pad.
+    for mods in [ui.Mods { ctrl: true }, ui.Mods { ctrl: true, shift: true }, cmd, ui.Mods { cmd: true, shift: true }] {
+        for ch in [61u32, 43] { v.key(.Char { ch }, mods, .Zoom { by: 1.0 / 1.5, at: mid }) }
+        v.key(.Char { ch: 45 }, mods, .Zoom { by: 1.5, at: mid })
+    }
+    // Sent by audio.m when the trackpad is pinched.
+    v.key(.F { n: 12 }, ui.Mods { ctrl: true, opt: true, shift: true }, .Pinch { x: g.x, w: g.w })
     v.key(.Space, ui.Mods {}, .Play)
     v.key(.Char { ch: 114 }, ui.Mods {}, .Record)
     v.key(.Home, ui.Mods {}, .Stop)
     v.key(.Char { ch: 109 }, ui.Mods {}, .MuteSel)
     v.key(.Char { ch: 108 }, ui.Mods {}, .Loop)
     v.key(.Char { ch: 76 }, ui.Mods { shift: true }, .LoopSel)
+    v.key(.Char { ch: 115 }, ui.Mods {}, .Split)
+    v.key(.Char { ch: 99 }, ui.Mods {}, .Crop)
     v.key(.Backspace, ui.Mods {}, .Delete)
     v.key(.Delete, ui.Mods {}, .Delete)
     v.key(.Escape, ui.Mods {}, .Cancel)
@@ -882,7 +995,7 @@ priv fn draw(s: Studio, mut v: ui.View<Msg>) {
     let g = grid(s, v.width(), v.height())
     let root = surface(mut v, BG)
     v.stack("root", ui.Box { h: .Fill, style: root }) { mut v =>
-        keys(mut v)
+        keys(s, mut v, g)
         v.row("window", ui.Box { h: .Fill }) { mut v =>
             sidebar(s, mut v, g)
             v.col("studio", ui.Box { h: .Fill }) { mut v =>
@@ -897,6 +1010,7 @@ priv fn draw(s: Studio, mut v: ui.View<Msg>) {
         }
         if s.menu { input_menu(s, mut v) }
         if s.choosing { status_menu(s, mut v) }
+        if s.agent_menu { agent_menu(s, mut v) }
         // A sample on its way from the bin follows the pointer until it is over the timeline.
         if s.drag is .Some(d) && d.from_bin && d.moved && !d.over {
             v.row("ghost", at(d.x + g.x + 10.0, d.y + g.y + 6.0)) { mut v => tag(mut v, "chip", "TAKE ${two(d.i + 1)}", COLORS[d.i % 6]) }

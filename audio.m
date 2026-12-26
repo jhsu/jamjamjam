@@ -2,8 +2,11 @@
 #import <AppKit/AppKit.h>
 #import <AudioToolbox/AudioToolbox.h>
 #import <CoreAudio/CoreAudio.h>
+#import <CoreAudioKit/CoreAudioKit.h>
 #import <CoreText/CoreText.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import <fcntl.h>
+#import <os/lock.h>
 #import <stdatomic.h>
 
 // Main-thread bridge. Track references are stable sample IDs (milliseconds).
@@ -20,7 +23,15 @@ static uint64_t openDay;
 static uint64_t chosenStatus[32];
 // `queued` is how many seconds of playback are scheduled while looping.
 static double loopA, loopB, queued;
+// The day's tempo, and how many beats make a bar.
+static double bpm = 120;
+static uint64_t beats = 4;
+// Each clip has a number of its own for as long as it exists, which agents know it by.
+static uint64_t nextClip;
+// How deep in the history each step taken by an agent is.
+static NSMutableIndexSet *agentSteps;
 static NSString *const manifest = @"session.plist";
+static void loadSong(void);
 
 static NSURL *file(NSNumber *number) {
     return [folder URLByAppendingPathComponent:[number.stringValue stringByAppendingString:@".wav"]];
@@ -35,9 +46,15 @@ static uint64_t statusIn(NSDictionary *data) {
 static BOOL save(void) {
     if (!opened) return NO;
     return [@{@"tracks": tracks, @"samples": samples, @"status": statuses()[chosenStatus[openDay]],
+        @"bpm": @(bpm), @"beats": @(beats),
         @"loop": @{@"start":@(loopA), @"end":@(loopB), @"on":@(loopOn)}}
         writeToURL:[folder URLByAppendingPathComponent:manifest] atomically:YES];
 }
+// A clip plays `length` seconds of its sample from `offset`. Without them it plays all of it.
+static const double MIN_CLIP = 0.05;
+static double fullOf(NSDictionary *t) { return [samples[[t[@"sample"] unsignedIntegerValue]][@"duration"] doubleValue]; }
+static double offsetOf(NSDictionary *t) { return [t[@"offset"] doubleValue]; }
+static double lengthOf(NSDictionary *t) { return t[@"length"] ? [t[@"length"] doubleValue] : fullOf(t); }
 static NSUInteger laneOf(NSDictionary *t) { return [t[@"lane"] unsignedIntegerValue]; }
 static NSDictionary *with(NSDictionary *t, NSDictionary *changes) {
     NSMutableDictionary *copy = [t mutableCopy];
@@ -105,15 +122,57 @@ uint64_t jam_open(uint64_t day) {
     samples = [data[@"samples"] mutableCopy] ?: [NSMutableArray new];
     history = [NSMutableArray new];
     chosenStatus[day] = statusIn(data);
+    bpm = data[@"bpm"] ? MIN(300, MAX(20, [data[@"bpm"] doubleValue])) : 120;
+    beats = data[@"beats"] ? MIN(12, MAX(1, [data[@"beats"] unsignedIntegerValue])) : 4;
     loopA = [data[@"loop"][@"start"] doubleValue];
     loopB = [data[@"loop"][@"end"] doubleValue];
     loopOn = [data[@"loop"][@"on"] boolValue] && loopB > loopA;
     // Sessions saved before lanes existed had one clip per track.
     for (NSUInteger i=0; i<tracks.count; i++)
         if (!tracks[i][@"lane"]) tracks[i] = with(tracks[i], @{@"lane":@(i)});
+    agentSteps = [NSMutableIndexSet new];
+    nextClip = 1;
+    for (NSDictionary *t in tracks) nextClip = MAX(nextClip, [t[@"id"] unsignedLongLongValue] + 1);
+    for (NSUInteger i=0; i<tracks.count; i++)
+        if (!tracks[i][@"id"]) tracks[i] = with(tracks[i], @{@"id":@(nextClip++)});
     opened = YES;
+    loadSong();
     return 0;
 }
+// 0 beats per minute, 1 beats per bar.
+double jam_tempo(uint64_t field) { return field == 0 ? bpm : beats; }
+uint64_t jam_set_tempo(double perMinute, uint64_t perBar) {
+    bpm = perMinute;
+    beats = perBar;
+    return save() ? 0 : 1;
+}
+
+// Blood has no pinch input. Add pinches up here, and nudge it with a key nobody types.
+static double pinched = 1, pinchX;
+void jam_watch_pinch(void) {
+    static id watcher;
+    if (watcher) return;
+    watcher = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskMagnify handler:^NSEvent *(NSEvent *event) {
+        NSWindow *window = event.window ?: NSApp.mainWindow;
+        // Koala has a window of its own.
+        if (!window || [window.delegate isKindOfClass:NSClassFromString(@"KoalaCloser")]) return event;
+        pinched *= MAX(0.2, 1 + event.magnification);
+        pinchX = event.locationInWindow.x;
+        [NSApp postEvent:[NSEvent keyEventWithType:NSEventTypeKeyDown location:event.locationInWindow
+            modifierFlags:NSEventModifierFlagControl|NSEventModifierFlagOption|NSEventModifierFlagShift
+            timestamp:event.timestamp windowNumber:window.windowNumber context:nil characters:@"" charactersIgnoringModifiers:@""
+            isARepeat:NO keyCode:111] atStart:NO]; // F12
+        return nil;
+    }];
+}
+// 0 how much the fingers have spread since last asked, 1 where they are in the window.
+double jam_pinch(uint64_t field) {
+    if (field == 1) return pinchX;
+    double spread = pinched;
+    pinched = 1;
+    return spread;
+}
+
 // Make Departure Mono available to this process. It sits in the bundle, or in fonts/ when run from the project.
 uint64_t jam_load_font(void) {
     NSString *name = @"DepartureMono-Regular";
@@ -130,14 +189,22 @@ double jam_info(uint64_t i, uint64_t field) {
     if (field == 1) return [t[@"sample"] doubleValue];
     if (field == 2) return [t[@"mute"] boolValue];
     if (field == 5) return laneOf(t);
-    return [samples[[t[@"sample"] unsignedIntegerValue]][@"duration"] doubleValue];
+    if (field == 6) return offsetOf(t);
+    if (field == 8) return [t[@"id"] doubleValue];
+    return lengthOf(t);
+}
+// Where the clip with this number is, or the number of clips if it is gone.
+uint64_t jam_find(uint64_t number) {
+    NSUInteger i = 0;
+    while (i < tracks.count && [tracks[i][@"id"] unsignedLongLongValue] != number) i++;
+    return i;
 }
 double jam_peak(uint64_t sample, uint64_t index) {
     NSData *data = samples[sample][@"peaks"];
     return index < data.length ? ((const uint8_t *)data.bytes)[index] / 255.0 : 0;
 }
-static NSDictionary *describe(NSNumber *number) {
-    AVAudioFile *audio = [[AVAudioFile alloc] initForReading:file(number) error:nil];
+static NSDictionary *describe(NSNumber *number, NSURL *url) {
+    AVAudioFile *audio = [[AVAudioFile alloc] initForReading:url error:nil];
     if (!audio || audio.length <= 0) return nil;
     AVAudioPCMBuffer *buf = [[AVAudioPCMBuffer alloc] initWithPCMFormat:audio.processingFormat frameCapacity:8192];
     uint8_t peaks[512] = {};
@@ -153,19 +220,49 @@ static NSDictionary *describe(NSNumber *number) {
     return @{@"id":number, @"duration":@(length/audio.processingFormat.sampleRate),
              @"peaks":[NSData dataWithBytes:peaks length:sizeof peaks]};
 }
-// 0 add sample i, 1 remove clip i, 2 toggle mute on `lane`, 3 move clip i, 4 undo.
-uint64_t jam_edit(uint64_t op, uint64_t i, double at, uint64_t lane) {
+// Cut clip i in two at `at`. The second part joins the end of the list.
+static void split(NSUInteger i, double at) {
+    NSDictionary *t = tracks[i];
+    double rate = [[AVAudioFile alloc] initForReading:file(samples[[t[@"sample"] unsignedIntegerValue]][@"id"]) error:nil].processingFormat.sampleRate ?: 44100;
+    // On a whole frame, so that the parts meet exactly.
+    double start = [t[@"start"] doubleValue], first = llround((at - start)*rate)/rate, rest = lengthOf(t) - first;
+    if (first < MIN_CLIP || rest < MIN_CLIP) return;
+    tracks[i] = with(t, @{@"offset":@(offsetOf(t)), @"length":@(first)});
+    [tracks addObject:with(t, @{@"id":@(nextClip++), @"start":@(start + first), @"offset":@(offsetOf(t) + first), @"length":@(rest)})];
+}
+static void addClip(uint64_t sample, double at, NSUInteger lane) {
+    [tracks addObject:@{@"id":@(nextClip++), @"sample":@(sample), @"start":@(at), @"lane":@(lane), @"mute":@(laneMuted(lane, NSNotFound, NO))}];
+}
+// Note the arrangement as it is, to come back to.
+static void remember(BOOL agent) {
+    if (agent) [agentSteps addIndex:history.count];
+    else [agentSteps removeIndex:history.count];
+    [history addObject:[tracks copy]];
+}
+// 0 add sample i, 1 remove clip i, 2 toggle mute on `lane`, 3 move clip i, 4 undo, 5 copy clip i,
+// 6 split clip i at `at` (or every clip there, if there is no clip i), 7 crop clip i to `length`
+// seconds of its sample from `offset`.
+uint64_t jam_edit(uint64_t op, uint64_t i, double at, uint64_t lane, double offset, double length) {
     if (op == 4) {
         if (!history.count) return 0;
         tracks = [history.lastObject mutableCopy];
         [history removeLastObject];
         return save() ? 0 : 1;
     }
-    [history addObject:[tracks copy]];
+    remember(NO);
     at = MAX(0, at);
-    if (op == 0) {
-        [tracks addObject:@{@"sample":@(i), @"start":@(at), @"lane":@(lane), @"mute":@(laneMuted(lane, NSNotFound, NO))}];
-    } else if (op == 1) [tracks removeObjectAtIndex:i];
+    if (op == 0) addClip(i, at, lane);
+    else if (op == 1) [tracks removeObjectAtIndex:i];
+    else if (op == 5) [tracks addObject:with(tracks[i], @{@"id":@(nextClip++), @"start":@(at), @"lane":@(lane), @"mute":@(laneMuted(lane, NSNotFound, NO))})];
+    else if (op == 6) {
+        NSUInteger count = tracks.count;
+        if (i < count) split(i, at);
+        else for (NSUInteger k=0; k<count; k++) split(k, at);
+    } else if (op == 7) {
+        offset = MAX(0, MIN(offset, fullOf(tracks[i]) - MIN_CLIP));
+        length = MIN(MAX(length, MIN_CLIP), fullOf(tracks[i]) - offset);
+        tracks[i] = with(tracks[i], @{@"start":@(at), @"offset":@(offset), @"length":@(length)});
+    }
     else if (op == 3) {
         BOOL mute = laneMuted(lane, i, [tracks[i][@"mute"] boolValue]);
         tracks[i] = with(tracks[i], @{@"start":@(at), @"lane":@(lane), @"mute":@(mute)});
@@ -186,11 +283,12 @@ static void schedule(double when, double from, double to) {
         AVAudioFile *audio = files[i];
         double rate = audio.processingFormat.sampleRate;
         double start = [tracks[i][@"start"] doubleValue];
-        double a = MAX(from, start), b = MIN(to, start + audio.length/rate);
+        double offset = offsetOf(tracks[i]);
+        double a = MAX(from, start), b = MIN(to, start + lengthOf(tracks[i]));
         if (b <= a) continue;
         // Round both ends the same way so back-to-back passes meet exactly.
         AVAudioFramePosition first = llround((when + a - from)*rate), last = llround((when + b - from)*rate);
-        AVAudioFramePosition skip = MIN(llround((a - start)*rate), audio.length);
+        AVAudioFramePosition skip = MIN(llround((a - start + offset)*rate), audio.length);
         AVAudioFramePosition count = MIN(last - first, audio.length - skip);
         if (count <= 0) continue;
         [(AVAudioPlayerNode *)players[i] scheduleSegment:audio startingFrame:skip frameCount:(AVAudioFrameCount)count
@@ -210,6 +308,9 @@ static void queue(double elapsed) {
 static NSString *const inputKey = @"input", *const inputNameKey = @"inputName";
 // Each entry is @[uid, name]. The first is the system default, with an empty uid.
 static NSArray<NSArray<NSString *> *> *inputs;
+// Stands in for a device uid when recording what Koala plays.
+static NSString *const koalaInput = @"jamjamjam.koala";
+static const AudioComponentDescription koalaKind = {kAudioUnitType_MusicDevice, 'KoaM', 'ElfA', 0, 0};
 
 static AudioObjectPropertyAddress property(AudioObjectPropertySelector what, AudioObjectPropertyScope scope) {
     return (AudioObjectPropertyAddress){what, scope, kAudioObjectPropertyElementMain};
@@ -233,6 +334,7 @@ static NSArray *findInputs(void) {
     AudioObjectGetPropertyData(kAudioObjectSystemObject, &where, 0, NULL, &size, &usual);
     NSString *name = usual ? deviceText(usual, kAudioObjectPropertyName) : nil;
     NSMutableArray *found = [@[@[@"", name ? [NSString stringWithFormat:@"System default (%@)", name] : @"System default"]] mutableCopy];
+    if (AudioComponentFindNext(NULL, &koalaKind)) [found addObject:@[koalaInput, @"Koala Sampler"]];
 
     where = property(kAudioHardwarePropertyDevices, kAudioObjectPropertyScopeGlobal);
     size = 0;
@@ -264,6 +366,8 @@ uint64_t jam_inputs(void) {
     return inputs.count;
 }
 uint64_t jam_input(void) { return placeOf(inputs, chosen()); }
+static BOOL fromKoala(void) { return [chosen() isEqual:koalaInput]; }
+uint64_t jam_from_koala(void) { return fromKoala(); }
 void jam_pick_input(uint64_t i) {
     if (i >= inputs.count || i == jam_input()) return;
     [NSUserDefaults.standardUserDefaults setObject:inputs[i][0] forKey:inputKey];
@@ -283,6 +387,9 @@ uint64_t jam_input_name(uint64_t i, uint8_t *out, uint64_t cap) {
 
 enum { RATE = 44100, CHUNK = 1024 };
 static AudioQueueRef tape;
+// Set while a take comes from Koala instead of `tape`. The lock covers the take's file.
+static BOOL tapped;
+static os_unfair_lock tapLock = OS_UNFAIR_LOCK_INIT;
 static AudioFileID tapeFile;
 // Written by the queue's thread. `goAt` is when the take begins, or 0 until that is known.
 static _Atomic double goAt, lastHeard;
@@ -322,7 +429,231 @@ static void heard(void *user, AudioQueueRef queue, AudioQueueBufferRef buffer, c
     }
     AudioQueueEnqueueBuffer(queue, buffer, 0, NULL);
 }
+// --- Koala ---
+
+// The Koala Sampler plugin runs in a process of its own and plays through its own engine,
+// so it keeps sounding while the transport stops and starts. Everything here is on the main
+// thread except `tap`.
+enum { OFF, OPENING, ON, NOT_OPENED, CRASHED };
+static NSString *const songName = @"koala.plist";
+static uint64_t koala;
+static AVAudioEngine *koalaEngine;
+static AVAudioUnit *koalaUnit;
+static NSWindow *koalaWindow;
+static NSTimer *koalaTimer;
+static id koalaWatcher;
+// `blank` is Koala with nothing in it. `settled` is the content last loaded or saved.
+static NSDictionary *blank;
+static NSArray *settled;
+// The day's saved song could not be read, so nothing may overwrite it.
+static BOOL songBad;
+// Host time up to which Koala's sound has arrived.
+static _Atomic double tapEnd;
+
+static uint32_t little(const uint8_t *p, int n) {
+    uint32_t value = 0;
+    while (n--) value = value << 8 | p[n];
+    return value;
+}
+// What a saved state holds, leaving out details that change by themselves such as file dates
+// and free disk space. The state has a zip of settings, listed by checksum, and the samples.
+static NSArray *content(NSDictionary *state) {
+    NSData *zip = state[@"zipData"];
+    if (![zip isKindOfClass:NSData.class] || zip.length < 22) return nil;
+    const uint8_t *bytes = zip.bytes;
+    NSUInteger end = zip.length - 22;
+    while (end && little(bytes + end, 4) != 0x06054b50) end--;
+    if (!end) return nil;
+    NSMutableDictionary *entries = [NSMutableDictionary new];
+    NSUInteger at = little(bytes + end + 16, 4);
+    for (uint32_t left = little(bytes + end + 10, 2); left; left--) {
+        if (at + 46 > end || little(bytes + at, 4) != 0x02014b50) return nil;
+        NSUInteger length = little(bytes + at + 28, 2);
+        if (at + 46 + length > end) return nil;
+        NSString *name = [[NSString alloc] initWithBytes:bytes + at + 46 length:length encoding:NSUTF8StringEncoding];
+        if (name && ![name isEqual:@"song.json"] && ![name isEqual:@"editor.json"]) entries[name] = @(little(bytes + at + 16, 4));
+        at += 46 + length + little(bytes + at + 30, 2) + little(bytes + at + 32, 2);
+    }
+    return @[entries, state[@"samples"] ?: @[]];
+}
+// Save Koala's song beside the open day's takes if it has changed.
+static BOOL keepSong(void) {
+    if (koala != ON || !opened || songBad) return YES;
+    NSDictionary *state = koalaUnit.AUAudioUnit.fullState;
+    NSArray *now = content(state);
+    if (!now) return NO;
+    if ([now isEqual:settled]) return YES;
+    NSData *data = [NSPropertyListSerialization dataWithPropertyList:state format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];
+    if (![data writeToURL:[folder URLByAppendingPathComponent:songName] options:NSDataWritingAtomic error:nil]) return NO;
+    settled = now;
+    return YES;
+}
+// Put the open day's song in Koala, or an empty one.
+static void loadSong(void) {
+    songBad = NO;
+    if (koala != ON) return;
+    NSURL *url = [folder URLByAppendingPathComponent:songName];
+    NSDictionary *state = [NSDictionary dictionaryWithContentsOfURL:url];
+    if (!content(state)) {
+        songBad = [NSFileManager.defaultManager fileExistsAtPath:url.path];
+        state = blank;
+    }
+    if (![content(state) isEqual:settled]) koalaUnit.AUAudioUnit.fullState = state;
+    settled = content(koalaUnit.AUAudioUnit.fullState);
+}
+static void tap(AVAudioPCMBuffer *buffer, AVAudioTime *when) {
+    double now = NSProcessInfo.processInfo.systemUptime;
+    double begin = when.hostTimeValid ? [AVAudioTime secondsForHostTime:when.hostTime] : now - (double)buffer.frameLength/RATE;
+    const float *left = buffer.floatChannelData[0], *right = buffer.floatChannelData[buffer.format.channelCount - 1];
+    os_unfair_lock_lock(&tapLock);
+    if (tapped) {
+        double go = goAt;
+        for (UInt32 at=0; at<buffer.frameLength; at+=CHUNK) {
+            int16_t mono[CHUNK];
+            UInt32 frames = MIN(CHUNK, buffer.frameLength - at);
+            float top = 0;
+            for (UInt32 i=0; i<frames; i++) {
+                float x = MAX(-1, MIN(1, (left[at+i] + right[at+i])/2));
+                top = MAX(top, fabsf(x));
+                mono[i] = lrintf(x*32767);
+            }
+            loudness = MAX(top, loudness*0.8f);
+            if (go > 0) keep(mono, frames, begin + (double)at/RATE, go);
+        }
+        lastHeard = now;
+        tapEnd = begin + (double)buffer.frameLength/RATE;
+    }
+    os_unfair_lock_unlock(&tapLock);
+}
+// Let go of Koala without saving.
+static void dropKoala(uint64_t why) {
+    koala = why;
+    [koalaTimer invalidate];
+    koalaTimer = nil;
+    if (koalaWatcher) [NSNotificationCenter.defaultCenter removeObserver:koalaWatcher];
+    koalaWatcher = nil;
+    koalaWindow.delegate = nil;
+    [koalaWindow orderOut:nil];
+    koalaWindow.contentViewController = nil;
+    koalaWindow = nil;
+    @try { [koalaEngine stop]; } @catch (NSException *e) {}
+    koalaEngine = nil;
+    koalaUnit = nil;
+    blank = nil;
+    settled = nil;
+}
+// Save the song and close Koala.
+uint64_t jam_koala_off(void) {
+    if (!keepSong()) return 1;
+    dropKoala(OFF);
+    return 0;
+}
+uint64_t jam_koala_keep(void) { return keepSong() ? 0 : 1; }
+uint64_t jam_koala(void) {
+    // Nothing announces that Koala's process has died, but asking it anything then fails.
+    Float64 latency = 0;
+    UInt32 size = sizeof latency;
+    if (koala == ON && AudioUnitGetProperty(koalaUnit.audioUnit, kAudioUnitProperty_Latency, kAudioUnitScope_Global, 0, &latency, &size)) dropKoala(CRASHED);
+    return koala;
+}
+uint64_t jam_koala_found(void) { return AudioComponentFindNext(NULL, &koalaKind) != NULL; }
+uint64_t jam_koala_bad(void) { return koala == ON && songBad; }
+
+@interface KoalaCloser : NSObject <NSWindowDelegate>
+@end
+@implementation KoalaCloser
+// Closing the window turns Koala off, unless that would cost a take or the song.
+- (BOOL)windowShouldClose:(NSWindow *)window {
+    if (tapped || !keepSong()) { NSBeep(); return NO; }
+    dropKoala(OFF);
+    return NO;
+}
+@end
+static KoalaCloser *closer;
+
+static void showKoala(NSViewController *view, NSWindow *beside) {
+    koalaWindow = [NSWindow windowWithContentViewController:view];
+    koalaWindow.styleMask = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable;
+    koalaWindow.releasedWhenClosed = NO;
+    koalaWindow.title = @"Koala Sampler";
+    closer = closer ?: [KoalaCloser new];
+    koalaWindow.delegate = closer;
+    [koalaWindow center];
+    NSRect room = (beside.screen ?: NSScreen.mainScreen).visibleFrame, frame = koalaWindow.frame;
+    if (beside) {
+        // Beside the main window if there is room, otherwise over its right edge.
+        frame.origin.x = MIN(NSMaxX(beside.frame) + 8, NSMaxX(room) - frame.size.width);
+        frame.origin.y = MAX(NSMaxY(beside.frame) - frame.size.height, NSMinY(room));
+        [koalaWindow setFrameOrigin:frame.origin];
+    }
+    [koalaWindow makeKeyAndOrderFront:nil];
+}
+static BOOL wireKoala(void) {
+    AVAudioFormat *format = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:RATE channels:2];
+    @try {
+        koalaEngine = [AVAudioEngine new];
+        [koalaEngine attachNode:koalaUnit];
+        [koalaEngine connect:koalaUnit to:koalaEngine.mainMixerNode format:format];
+        [koalaUnit installTapOnBus:0 bufferSize:CHUNK format:format block:^(AVAudioPCMBuffer *buffer, AVAudioTime *when) { tap(buffer, when); }];
+        return [koalaEngine startAndReturnError:nil];
+    } @catch (NSException *e) { return NO; }
+}
+static void watchKoala(void) {
+    // Headphones came or went. A take in progress ends there, since the sound has a gap.
+    koalaWatcher = [NSNotificationCenter.defaultCenter addObserverForName:AVAudioEngineConfigurationChangeNotification object:koalaEngine queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+        os_unfair_lock_lock(&tapLock);
+        if (tapped) lastHeard = 0;
+        os_unfair_lock_unlock(&tapLock);
+        if (!tapped) [koalaEngine startAndReturnError:nil];
+    }];
+    // A crash then costs a minute at most. Saving can stutter, so not during playback.
+    koalaTimer = [NSTimer scheduledTimerWithTimeInterval:60 repeats:YES block:^(NSTimer *timer) { if (!playing) keepSong(); }];
+}
+// Open Koala, or bring its window forward.
+void jam_koala_show(void) {
+    if (koala == OPENING) return;
+    if (koala == ON) {
+        [koalaWindow deminiaturize:nil];
+        [koalaWindow makeKeyAndOrderFront:nil];
+        return;
+    }
+    koala = OPENING;
+    NSWindow *beside = NSApp.mainWindow;
+    [AVAudioUnit instantiateWithComponentDescription:koalaKind options:kAudioComponentInstantiation_LoadOutOfProcess completionHandler:^(AVAudioUnit *unit, NSError *error) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            // Quitting may have come first.
+            if (koala != OPENING) return;
+            koalaUnit = unit;
+            if (!unit || !wireKoala()) { dropKoala(NOT_OPENED); return; }
+            [unit.AUAudioUnit requestViewControllerWithCompletionHandler:^(NSViewController *view) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (koala != OPENING || koalaUnit != unit) return;
+                    blank = unit.AUAudioUnit.fullState;
+                    settled = content(blank);
+                    if (!view || !settled) { dropKoala(NOT_OPENED); return; }
+                    koala = ON;
+                    watchKoala();
+                    if (opened) loadSong();
+                    showKoala(view, beside);
+                });
+            }];
+        });
+    }];
+}
+
+// --- Takes ---
+
 static void closeTape(void) {
+    if (tapped) {
+        // Sound arrives in batches, so let the one being played now come in.
+        double now = NSProcessInfo.processInfo.systemUptime;
+        while (tapEnd < now && NSProcessInfo.processInfo.systemUptime < now + 0.25) usleep(5000);
+        os_unfair_lock_lock(&tapLock);
+        tapped = NO;
+        os_unfair_lock_unlock(&tapLock);
+        // It stays stopped after an output change until the take is over.
+        if (koala == ON && !koalaEngine.isRunning) [koalaEngine startAndReturnError:nil];
+    }
     if (tape) { AudioQueueStop(tape, true); AudioQueueDispose(tape, true); }
     if (tapeFile) AudioFileClose(tapeFile);
     tape = NULL;
@@ -334,6 +665,16 @@ static void scrapTape(void) {
     closeTape();
     [NSFileManager.defaultManager removeItemAtURL:file(@(take)) error:nil];
 }
+static uint64_t awaitSound(BOOL ok) {
+    double give_up = NSProcessInfo.processInfo.systemUptime + 3;
+    while (ok && lastHeard == 0) {
+        if (NSProcessInfo.processInfo.systemUptime > give_up) ok = NO;
+        else usleep(5000);
+    }
+    if (ok) return 0;
+    scrapTape();
+    return 4;
+}
 // Open the chosen input and wait until sound is really arriving. Bluetooth can take a second.
 static uint64_t openTape(void) {
     NSString *uid = chosen();
@@ -344,6 +685,15 @@ static uint64_t openTape(void) {
     AudioStreamBasicDescription format = {.mSampleRate=RATE, .mFormatID=kAudioFormatLinearPCM,
         .mFormatFlags=kAudioFormatFlagIsSignedInteger|kAudioFormatFlagIsPacked, .mBytesPerPacket=2,
         .mFramesPerPacket=1, .mBytesPerFrame=2, .mChannelsPerFrame=1, .mBitsPerChannel=16};
+    if (fromKoala()) {
+        if (koala != ON) { jam_koala_show(); return 10; }
+        if (!koalaEngine.isRunning && ![koalaEngine startAndReturnError:nil]) return 4;
+        if (AudioFileCreateWithURL((__bridge CFURLRef)file(@(take)), kAudioFileWAVEType, &format, kAudioFileFlags_EraseFile, &tapeFile)) return 4;
+        os_unfair_lock_lock(&tapLock);
+        tapped = YES;
+        os_unfair_lock_unlock(&tapLock);
+        return awaitSound(YES);
+    }
     if (AudioQueueNewInput(&format, heard, NULL, NULL, NULL, 0, &tape)) { tape = NULL; return 4; }
     CFStringRef device = (__bridge CFStringRef)uid;
     BOOL ok = (!uid.length || !AudioQueueSetProperty(tape, kAudioQueueProperty_CurrentDevice, &device, sizeof device))
@@ -352,19 +702,11 @@ static uint64_t openTape(void) {
         AudioQueueBufferRef buffer;
         ok = !AudioQueueAllocateBuffer(tape, CHUNK*2, &buffer) && !AudioQueueEnqueueBuffer(tape, buffer, 0, NULL);
     }
-    ok = ok && !AudioQueueStart(tape, NULL);
-    double give_up = NSProcessInfo.processInfo.systemUptime + 3;
-    while (ok && lastHeard == 0) {
-        if (NSProcessInfo.processInfo.systemUptime > give_up) ok = NO;
-        else usleep(5000);
-    }
-    if (ok) return 0;
-    scrapTape();
-    return 4;
+    return awaitSound(ok && !AudioQueueStart(tape, NULL));
 }
 double jam_level(void) { return loudness; }
 // Whether the input is still delivering; it stops when unplugged.
-uint64_t jam_hearing(void) { return !tape || NSProcessInfo.processInfo.systemUptime - lastHeard < 1; }
+uint64_t jam_hearing(void) { return !(tape || tapped) || NSProcessInfo.processInfo.systemUptime - lastHeard < 1; }
 
 // --- Transport ---
 
@@ -395,9 +737,9 @@ static void silence(void) {
 uint64_t jam_stop(void) {
     playing = NO;
     silence();
-    if (!tape) return 0;
+    if (!tape && !tapped) return 0;
     closeTape();
-    NSDictionary *sample = describe(@(take));
+    NSDictionary *sample = describe(@(take), file(@(take)));
     if (!sample) {
         if (!written) [NSFileManager.defaultManager removeItemAtURL:file(@(take)) error:nil];
         return 4;
@@ -405,11 +747,12 @@ uint64_t jam_stop(void) {
     [samples addObject:sample];
     NSUInteger lane = 0;
     for (NSDictionary *t in tracks) lane = MAX(lane, laneOf(t)+1);
-    uint64_t result = jam_edit(0, samples.count-1, origin, lane);
+    uint64_t result = jam_edit(0, samples.count-1, origin, lane, 0, 0);
     return tapeFailed ? 4 : result;
 }
 uint64_t jam_start(double at, uint64_t record) {
-    if (record) {
+    // Koala needs no microphone access.
+    if (record && !fromKoala()) {
         if (![NSBundle.mainBundle objectForInfoDictionaryKey:@"NSMicrophoneUsageDescription"]) return 6;
         AVAuthorizationStatus auth = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
         if (auth == AVAuthorizationStatusNotDetermined) {
@@ -417,6 +760,8 @@ uint64_t jam_start(double at, uint64_t record) {
             return 2;
         }
         if (auth != AVAuthorizationStatusAuthorized) return 3;
+    }
+    if (record) {
         take = NSDate.date.timeIntervalSince1970 * 1000;
         uint64_t problem = openTape();
         if (problem) return problem;
@@ -443,7 +788,7 @@ uint64_t jam_start(double at, uint64_t record) {
         queued = loopB - at;
         queue(0);
         anchor = NSProcessInfo.processInfo.systemUptime + 0.1;
-        if (tape) goAt = anchor;
+        if (tape || tapped) goAt = anchor;
         AVAudioTime *begin = [AVAudioTime timeWithHostTime:[AVAudioTime hostTimeForSeconds:anchor]];
         for (AVAudioPlayerNode *p in players) [p playAtTime:begin];
     } @catch (NSException *e) {
@@ -460,7 +805,7 @@ uint64_t jam_permission(void) {
 
 // --- Export ---
 
-// Play `clips` (each @[url, start]) through an offline engine from zero to the end of the last one.
+// Play `clips` (each @[url, start, offset, length]) through an offline engine from zero to the end of the last one.
 // Reports the loudest sample, and writes a WAV when `out` is given.
 static BOOL render(NSArray<NSArray *> *clips, float gain, NSURL *out, float *peak) {
     @try {
@@ -479,12 +824,18 @@ static BOOL render(NSArray<NSArray *> *clips, float gain, NSURL *out, float *pea
             [mixer connect:voice to:mixer.mainMixerNode format:audio.processingFormat];
             [voices addObject:voice];
             [sources addObject:audio];
-            length = MAX(length, llround(([clip[1] doubleValue] + audio.length/audio.processingFormat.sampleRate)*44100));
+            length = MAX(length, llround(([clip[1] doubleValue] + [clip[3] doubleValue])*44100));
         }
         if (![mixer startAndReturnError:nil]) return NO;
         for (NSUInteger i=0; i<voices.count; i++) {
             double rate = sources[i].processingFormat.sampleRate;
-            [voices[i] scheduleFile:sources[i] atTime:[AVAudioTime timeWithSampleTime:llround([clips[i][1] doubleValue]*rate) atRate:rate] completionHandler:nil];
+            double start = [clips[i][1] doubleValue];
+            // Rounded as in `schedule`, so the parts of a split clip meet exactly.
+            AVAudioFramePosition first = llround(start*rate), skip = MIN(llround([clips[i][2] doubleValue]*rate), sources[i].length);
+            AVAudioFramePosition count = MIN(llround((start + [clips[i][3] doubleValue])*rate) - first, sources[i].length - skip);
+            if (count <= 0) continue;
+            [voices[i] scheduleSegment:sources[i] startingFrame:skip frameCount:(AVAudioFrameCount)count
+                atTime:[AVAudioTime timeWithSampleTime:first atRate:rate] completionHandler:nil];
             [voices[i] playAtTime:[AVAudioTime timeWithSampleTime:0 atRate:rate]];
         }
         AVAudioFile *wav = nil;
@@ -533,7 +884,7 @@ void jam_export(void) {
     if (exporting == 1 || exporting == 2) return;
     NSMutableArray *clips = [NSMutableArray new];
     for (NSDictionary *t in tracks)
-        if (![t[@"mute"] boolValue]) [clips addObject:@[file(samples[[t[@"sample"] unsignedIntegerValue]][@"id"]), t[@"start"]]];
+        if (![t[@"mute"] boolValue]) [clips addObject:@[file(samples[[t[@"sample"] unsignedIntegerValue]][@"id"]), t[@"start"], @(offsetOf(t)), @(lengthOf(t))]];
     if (!clips.count) { exporting = 0; return; }
     exporting = 1;
     NSSavePanel *panel = [NSSavePanel savePanel];
@@ -548,4 +899,653 @@ void jam_export(void) {
     };
     if (NSApp.mainWindow) [panel beginSheetModalForWindow:NSApp.mainWindow completionHandler:chosen];
     else [panel beginWithCompletionHandler:chosen];
+}
+
+// --- Agents ---
+
+// Tools for agents that connect to server.m. A call arrives on a thread of its own, waits here
+// for the interface to take it, and changes the open day the way the controls do.
+extern BOOL jam_serve(void);
+extern void jam_serve_stop(void);
+extern BOOL jam_serving(void);
+extern NSString *jam_address(void);
+
+// What the interface does with a call: nothing more, change the clips, catch up, loop, play or stop.
+enum { NO_CALL, ANSWERED, REARRANGE, CATCH_UP, LOOP, PLAY, STOP };
+enum { WAITING, TAKEN, GIVEN_UP };
+static const double LATEST = 6*3600;
+static const NSUInteger MOST_CLIPS = 128;
+
+@interface AgentCall : NSObject {
+@public
+    NSString *name, *text;
+    NSDictionary *args;
+    dispatch_semaphore_t done;
+    BOOL failed;
+    int state; // Guarded by `calls`.
+    // A sound file on its way in, or the sample to listen to.
+    NSURL *url;
+    NSDictionary *sample;
+}
+@end
+@implementation AgentCall
+@end
+
+static NSMutableArray<AgentCall *> *calls;
+static int bell[2] = {-1, -1};
+static AgentCall *call;
+// What `call` would change the clips to, what they were, and how to say it.
+static NSMutableArray *planned;
+static NSArray *earlier;
+static NSString *did;
+static BOOL undoing;
+static double callNumbers[3];
+
+// --- What agents are told ---
+
+static double tidy(double x) { return round(x*1e6)/1e6; }
+static NSString *barAt(double t) {
+    // Rounded to a thousandth of a beat, which is finer than anyone hears.
+    long long n = llround(t*bpm/60*1000), beat = n/1000, part = n%1000;
+    NSString *text = [NSString stringWithFormat:@"%lld:%lld", beat/(long long)beats + 1, beat%(long long)beats + 1];
+    if (!part) return text;
+    text = [text stringByAppendingFormat:@".%03lld", part];
+    while ([text hasSuffix:@"0"]) text = [text substringToIndex:text.length - 1];
+    return text;
+}
+static NSDictionary *moment(double t) { return @{@"seconds":@(tidy(t)), @"bar":barAt(t)}; }
+static NSDictionary *clipFacts(NSDictionary *t) {
+    double from = offsetOf(t);
+    return @{@"clip":t[@"id"], @"sample":@([t[@"sample"] unsignedIntegerValue] + 1), @"layer":@(laneOf(t) + 1),
+        @"start":moment([t[@"start"] doubleValue]), @"length":@(tidy(lengthOf(t))), @"from":@(tidy(from)), @"to":@(tidy(from + lengthOf(t)))};
+}
+static NSString *say(NSDictionary *facts) {
+    NSData *data = [NSJSONSerialization dataWithJSONObject:facts options:NSJSONWritingSortedKeys|NSJSONWritingWithoutEscapingSlashes error:nil];
+    return [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+}
+static NSString *takeName(NSUInteger i) { return [NSString stringWithFormat:@"TAKE %02lu", i + 1]; }
+static NSUInteger laneCount(void) {
+    NSUInteger n = 0;
+    for (NSDictionary *t in tracks) n = MAX(n, laneOf(t) + 1);
+    return n;
+}
+static NSDictionary *dayFacts(uint64_t status, uint64_t sel, double head, BOOL recording) {
+    NSMutableArray *layers = [NSMutableArray new], *bin = [NSMutableArray new];
+    double end = 0;
+    for (NSUInteger lane=0; lane<laneCount(); lane++) {
+        NSMutableArray *clips = [NSMutableArray new];
+        for (NSDictionary *t in tracks) if (laneOf(t) == lane) {
+            [clips addObject:clipFacts(t)];
+            end = MAX(end, [t[@"start"] doubleValue] + lengthOf(t));
+        }
+        [clips sortUsingComparator:^(NSDictionary *a, NSDictionary *b) { return [a[@"start"][@"seconds"] compare:b[@"start"][@"seconds"]]; }];
+        [layers addObject:@{@"layer":@(lane + 1), @"muted":@(laneMuted(lane, NSNotFound, NO)), @"clips":clips}];
+    }
+    for (NSUInteger i=0; i<samples.count; i++) {
+        NSUInteger used = 0;
+        for (NSDictionary *t in tracks) used += [t[@"sample"] unsignedIntegerValue] == i;
+        [bin addObject:@{@"sample":@(i + 1), @"name":takeName(i), @"length":@(tidy([samples[i][@"duration"] doubleValue])), @"clips":@(used)}];
+    }
+    return @{@"day":@(openDay), @"date":[NSString stringWithFormat:@"2027-01-%02llu", openDay],
+        @"status":@{@"now":status < statuses().count ? statuses()[status] : @"", @"chosen_by":chosenStatus[openDay] ? @"user or agent" : @"date"},
+        @"tempo":@{@"bpm":@(bpm), @"beats_per_bar":@(beats)}, @"end":moment(end),
+        @"transport":@{@"state":recording ? @"recording" : playing ? @"playing" : @"stopped", @"playhead":moment(head)},
+        @"loop":@{@"on":@(loopOn), @"start":moment(loopA), @"end":moment(loopB)},
+        @"selected_clip":sel < tracks.count ? tracks[sel][@"id"] : NSNull.null, @"layers":layers, @"samples":bin};
+}
+
+// --- What agents say ---
+
+static NSString *number(id value, double *out) {
+    if (![value isKindOfClass:NSNumber.class] || !isfinite([value doubleValue])) return @"is not a number";
+    *out = [value doubleValue];
+    return nil;
+}
+// A place on the timeline: seconds, or bar:beat counted from 1.
+static NSString *position(id value, double *out) {
+    double t = 0;
+    if ([value isKindOfClass:NSNumber.class]) t = [value doubleValue];
+    else if ([value isKindOfClass:NSString.class]) {
+        NSArray<NSString *> *parts = [value componentsSeparatedByString:@":"];
+        double read[2] = {0, 0};
+        BOOL ok = parts.count <= 2;
+        for (NSUInteger i=0; ok && i<parts.count; i++) {
+            NSScanner *scanner = [NSScanner scannerWithString:parts[i]];
+            ok = [scanner scanDouble:&read[i]] && scanner.isAtEnd;
+        }
+        if (ok && parts.count == 2) {
+            ok = read[0] >= 1 && read[0] == floor(read[0]) && read[1] >= 1 && read[1] < beats + 1;
+            t = ((read[0] - 1)*beats + read[1] - 1)*60/bpm;
+        } else t = read[0];
+        if (!ok) return [NSString stringWithFormat:@"\"%@\" is not a position. Use seconds such as \"4.5\", or bar:beat such as \"3:1\", with beats from 1 up to %llu", value, beats];
+    } else return @"is not a position. Use seconds such as \"4.5\", or bar:beat such as \"3:1\"";
+    if (!isfinite(t) || t < 0 || t > LATEST) return @"is outside the day, which runs from 0 to 6 hours";
+    *out = t;
+    return nil;
+}
+static NSString *listed(id value, NSString *what, NSUInteger most) {
+    if (![value isKindOfClass:NSArray.class] || ![value count]) return [NSString stringWithFormat:@"`%@` must be a list with something in it.", what];
+    return [value count] > most ? [NSString stringWithFormat:@"`%@` holds at most %lu.", what, most] : nil;
+}
+static NSString *clipIn(id value, NSUInteger *i) {
+    double n = 0;
+    if (!number(value, &n) && n >= 1 && n < 1e15) {
+        *i = jam_find(n);
+        if (*i < tracks.count) return nil;
+    }
+    return [NSString stringWithFormat:@"There is no clip %@. Read the day again; it may have been removed.", value];
+}
+static NSString *sampleIn(id value, NSUInteger *i) {
+    double n = 0;
+    if (number(value, &n) || n < 1 || n > samples.count || n != floor(n)) return [NSString stringWithFormat:@"There is no sample %@. This day has %lu.", value, samples.count];
+    *i = n - 1;
+    if ([NSFileManager.defaultManager isReadableFileAtPath:file(samples[*i][@"id"]).path]) return nil;
+    return [NSString stringWithFormat:@"The WAV file of %@ is missing from the day's folder.", takeName(*i)];
+}
+// A layer counted from 1. Numbers past the last make new layers.
+static NSString *layerIn(id value, NSUInteger last, NSUInteger *lane) {
+    double n = 0;
+    if (number(value, &n) || n < 1 || n > last || n != floor(n)) return [NSString stringWithFormat:@"`layer` must be a whole number from 1 to %lu.", last];
+    *lane = n - 1;
+    return nil;
+}
+static NSString *plural(NSUInteger n, NSString *what) { return [NSString stringWithFormat:@"%lu %@%@", n, what, n == 1 ? @"" : @"s"]; }
+
+// --- The tools ---
+
+// Each of these works on `tracks` as if it were the real thing; `plan` puts the original back.
+static NSString *placeClips(NSDictionary *args) {
+    NSString *wrong = listed(args[@"clips"], @"clips", 64);
+    if (wrong) return wrong;
+    NSUInteger had = tracks.count, layers = laneCount(), fresh = layers;
+    for (NSDictionary *item in args[@"clips"]) {
+        if (![item isKindOfClass:NSDictionary.class]) return @"Each of `clips` must be an object.";
+        NSUInteger i = 0, lane = fresh;
+        if ((wrong = sampleIn(item[@"sample"], &i))) return wrong;
+        if (item[@"layer"]) { if ((wrong = layerIn(item[@"layer"], layers + 16, &lane))) return wrong; }
+        // Without a layer, each entry gets a new one below everything so far.
+        fresh = MAX(fresh, lane + 1);
+        double full = [samples[i][@"duration"] doubleValue], from = 0, to = full;
+        if (item[@"from"] && (wrong = number(item[@"from"], &from))) return [@"`from` " stringByAppendingFormat:@"%@.", wrong];
+        if (item[@"to"] && (wrong = number(item[@"to"], &to))) return [@"`to` " stringByAppendingFormat:@"%@.", wrong];
+        // Lengths are given to a millionth, so the end may be a hair past the sample's own.
+        if (to > full && to < full + 0.001) to = full;
+        if (from < 0 || to > full || to - from < MIN_CLIP) return [NSString stringWithFormat:@"`from` and `to` are seconds within %@, which is %g long, at least %g apart.", takeName(i), tidy(full), MIN_CLIP];
+        id spots = [item[@"at"] isKindOfClass:NSArray.class] ? item[@"at"] : item[@"at"] ? @[item[@"at"]] : nil;
+        if ((wrong = listed(spots, @"at", MOST_CLIPS))) return wrong;
+        for (id spot in spots) {
+            double at = 0;
+            if ((wrong = position(spot, &at))) return [NSString stringWithFormat:@"`at` %@.", wrong];
+            if (tracks.count >= MOST_CLIPS) return [NSString stringWithFormat:@"A day takes at most %lu clips from agents.", MOST_CLIPS];
+            addClip(i, at, lane);
+            if (item[@"from"] || item[@"to"]) tracks[tracks.count - 1] = with(tracks.lastObject, @{@"offset":@(from), @"length":@(to - from)});
+        }
+    }
+    did = [NSString stringWithFormat:@"Placed %@.", plural(tracks.count - had, @"clip")];
+    return nil;
+}
+static NSString *moveClips(NSDictionary *args) {
+    NSString *wrong = listed(args[@"moves"], @"moves", MOST_CLIPS);
+    if (wrong) return wrong;
+    NSUInteger layers = laneCount();
+    for (NSDictionary *item in args[@"moves"]) {
+        if (![item isKindOfClass:NSDictionary.class]) return @"Each of `moves` must be an object.";
+        NSUInteger i = 0;
+        if ((wrong = clipIn(item[@"clip"], &i))) return wrong;
+        double at = [tracks[i][@"start"] doubleValue];
+        NSUInteger lane = laneOf(tracks[i]);
+        BOOL mute = [tracks[i][@"mute"] boolValue];
+        if (!item[@"at"] && !item[@"layer"]) return @"Each of `moves` needs `at`, `layer` or both.";
+        if (item[@"at"] && (wrong = position(item[@"at"], &at))) return [NSString stringWithFormat:@"`at` %@.", wrong];
+        if (item[@"layer"]) {
+            if ((wrong = layerIn(item[@"layer"], layers + 16, &lane))) return wrong;
+            mute = laneMuted(lane, i, mute);
+        }
+        tracks[i] = with(tracks[i], @{@"start":@(at), @"lane":@(lane), @"mute":@(mute)});
+    }
+    did = [NSString stringWithFormat:@"Moved %@.", plural([args[@"moves"] count], @"clip")];
+    return nil;
+}
+static NSString *cropClip(NSDictionary *args) {
+    NSUInteger i = 0;
+    NSString *wrong = clipIn(args[@"clip"], &i);
+    if (wrong) return wrong;
+    NSDictionary *t = tracks[i];
+    double start = [t[@"start"] doubleValue], a = start, b = start + lengthOf(t);
+    if (!args[@"start"] && !args[@"end"]) return @"Give `start`, `end` or both.";
+    if (args[@"start"] && (wrong = position(args[@"start"], &a))) return [NSString stringWithFormat:@"`start` %@.", wrong];
+    if (args[@"end"] && (wrong = position(args[@"end"], &b))) return [NSString stringWithFormat:@"`end` %@.", wrong];
+    // The sound there is on the timeline, cropped or not.
+    double first = start - offsetOf(t), last = first + fullOf(t);
+    a = MAX(a, MAX(0, first));
+    b = MIN(b, last);
+    if (b - a < MIN_CLIP) return [NSString stringWithFormat:@"That leaves nothing. The sound of this clip runs from %g to %g seconds on the timeline.", tidy(MAX(0, first)), tidy(last)];
+    tracks[i] = with(t, @{@"start":@(a), @"offset":@(MAX(0, a - first)), @"length":@(b - a)});
+    did = [NSString stringWithFormat:@"Cropped a clip of %@.", takeName([t[@"sample"] unsignedIntegerValue])];
+    return nil;
+}
+static NSString *splitClip(NSDictionary *args) {
+    NSUInteger i = 0, had = tracks.count;
+    NSString *wrong = clipIn(args[@"clip"], &i) ?: listed(args[@"at"], @"at", MOST_CLIPS);
+    if (wrong) return wrong;
+    NSMutableArray<NSNumber *> *cuts = [NSMutableArray new];
+    for (id spot in args[@"at"]) {
+        double at = 0;
+        if ((wrong = position(spot, &at))) return [NSString stringWithFormat:@"`at` %@.", wrong];
+        [cuts addObject:@(at)];
+    }
+    if (had + cuts.count > MOST_CLIPS) return [NSString stringWithFormat:@"A day takes at most %lu clips from agents.", MOST_CLIPS];
+    // From the last cut back, so the clip itself keeps shrinking towards its start.
+    [cuts sortUsingComparator:^(NSNumber *a, NSNumber *b) { return [b compare:a]; }];
+    for (NSNumber *cut in cuts) {
+        NSUInteger count = tracks.count;
+        split(i, cut.doubleValue);
+        if (tracks.count == count) return [NSString stringWithFormat:@"%g seconds is not inside the clip, or leaves a part shorter than %g seconds. Nothing was split.", tidy(cut.doubleValue), MIN_CLIP];
+    }
+    did = [NSString stringWithFormat:@"Split a clip of %@ into %lu.", takeName([tracks[i][@"sample"] unsignedIntegerValue]), tracks.count - had + 1];
+    return nil;
+}
+static NSString *deleteClips(NSDictionary *args) {
+    NSString *wrong = listed(args[@"clips"], @"clips", MOST_CLIPS);
+    if (wrong) return wrong;
+    NSMutableIndexSet *gone = [NSMutableIndexSet new];
+    for (id value in args[@"clips"]) {
+        NSUInteger i = 0;
+        if ((wrong = clipIn(value, &i))) return wrong;
+        [gone addIndex:i];
+    }
+    [tracks removeObjectsAtIndexes:gone];
+    did = [NSString stringWithFormat:@"Removed %@.", plural(gone.count, @"clip")];
+    return nil;
+}
+// Try a change on a copy of the clips. Nothing happens to the real ones until `jam_agent_apply`.
+static uint64_t plan(NSString *(^change)(void), NSString **wrong) {
+    NSMutableArray *real = tracks;
+    earlier = [real copy];
+    tracks = [real mutableCopy];
+    *wrong = change();
+    if (!*wrong) compact();
+    planned = tracks;
+    tracks = real;
+    return REARRANGE;
+}
+static uint64_t begin(uint64_t busy, uint64_t status, uint64_t sel, double head, NSString **wrong) {
+    NSString *name = call->name;
+    NSDictionary *args = call->args;
+    if (!opened) { *wrong = @"The open day cannot be read. The user has to sort that out in jamjamjam."; return 0; }
+    if ([name isEqual:@"get_day"]) { did = say(dayFacts(status, sel, head, busy == 1)); return ANSWERED; }
+
+    double day = 0;
+    if (number(args[@"day"], &day)) { *wrong = @"`day` is missing. Pass the `day` you got from get_day."; return 0; }
+    if (day != openDay) { *wrong = [NSString stringWithFormat:@"January %llu is open now, not day %g. Read it with get_day first.", openDay, day]; return 0; }
+    if ([name isEqual:@"inspect_sample"]) {
+        NSUInteger i = 0;
+        if ((*wrong = sampleIn(args[@"sample"], &i))) return 0;
+        call->url = file(samples[i][@"id"]);
+        did = @"";
+        return ANSWERED;
+    }
+    if (busy == 1) *wrong = @"A recording is in progress. Leave the day alone until the user has finished it.";
+    if (busy == 2) *wrong = @"The user is moving something right now. Try again in a few seconds.";
+    if (busy == 3) *wrong = @"The user is exporting the day. Try again when that is done.";
+    if (*wrong) return 0;
+
+    if ([name isEqual:@"place_clips"]) return plan(^{ return placeClips(args); }, wrong);
+    if ([name isEqual:@"move_clips"]) return plan(^{ return moveClips(args); }, wrong);
+    if ([name isEqual:@"crop_clip"]) return plan(^{ return cropClip(args); }, wrong);
+    if ([name isEqual:@"split_clip"]) return plan(^{ return splitClip(args); }, wrong);
+    if ([name isEqual:@"delete_clips"]) return plan(^{ return deleteClips(args); }, wrong);
+    if ([name isEqual:@"undo"]) {
+        if (!history.count || ![agentSteps containsIndex:history.count - 1]) { *wrong = @"The last change to the clips was not made by an agent, so it is the user's to undo."; return 0; }
+        earlier = [tracks copy];
+        planned = [history.lastObject mutableCopy];
+        undoing = YES;
+        did = @"Undid the last agent change.";
+        return REARRANGE;
+    }
+    if ([name isEqual:@"mute_layer"]) {
+        NSUInteger lane = 0;
+        if (!tracks.count) { *wrong = @"There are no layers yet."; return 0; }
+        if ((*wrong = layerIn(args[@"layer"], laneCount(), &lane))) return 0;
+        if (![args[@"muted"] isKindOfClass:NSNumber.class]) { *wrong = @"`muted` must be true or false."; return 0; }
+        BOOL mute = [args[@"muted"] boolValue];
+        did = [NSString stringWithFormat:@"%@ layer %lu.", mute ? @"Muted" : @"Unmuted", lane + 1];
+        if (laneMuted(lane, NSNotFound, NO) == mute) { did = say(@{@"done":[NSString stringWithFormat:@"Layer %lu already was.", lane + 1]}); return ANSWERED; }
+        earlier = [tracks copy];
+        NSUInteger step = history.count;
+        // Reaches the running players, so playback goes on.
+        if (jam_edit(2, 0, 0, lane, 0, 0)) *wrong = @"The day could not be saved.";
+        [agentSteps addIndex:step];
+        return CATCH_UP;
+    }
+    if ([name isEqual:@"set_tempo"]) {
+        double rate = bpm, count = beats;
+        if (!args[@"bpm"] && !args[@"beats_per_bar"]) { *wrong = @"Give `bpm`, `beats_per_bar` or both."; return 0; }
+        if (args[@"bpm"] && (number(args[@"bpm"], &rate) || rate < 20 || rate > 300)) { *wrong = @"`bpm` must be from 20 to 300."; return 0; }
+        if (args[@"beats_per_bar"] && (number(args[@"beats_per_bar"], &count) || count < 2 || count > 7 || count != floor(count))) { *wrong = @"`beats_per_bar` must be a whole number from 2 to 7."; return 0; }
+        rate = round(rate*10)/10;
+        did = [NSString stringWithFormat:@"Set the tempo to %g in %g/4. It was %g in %llu/4.", rate, count, bpm, beats];
+        if (jam_set_tempo(rate, count)) *wrong = @"The day could not be saved.";
+        return CATCH_UP;
+    }
+    if ([name isEqual:@"set_status"]) {
+        NSUInteger i = [args[@"status"] isEqual:@"automatic"] ? 0 : [args[@"status"] isKindOfClass:NSString.class] && [args[@"status"] length] ? [statuses() indexOfObject:args[@"status"]] : NSNotFound;
+        if (i == NSNotFound) { *wrong = @"`status` must be automatic, upcoming, current, in-progress, done or past-due."; return 0; }
+        NSString *was = chosenStatus[openDay] ? statuses()[chosenStatus[openDay]] : @"automatic";
+        did = [NSString stringWithFormat:@"Set the status to %@. It was %@.", args[@"status"], was];
+        if (jam_set_status(i)) *wrong = @"The day could not be saved.";
+        return CATCH_UP;
+    }
+    if ([name isEqual:@"set_loop"]) {
+        double a = loopA, b = loopB;
+        NSString *bad = nil;
+        if (args[@"start"] && (bad = position(args[@"start"], &a))) { *wrong = [NSString stringWithFormat:@"`start` %@.", bad]; return 0; }
+        if (args[@"end"] && (bad = position(args[@"end"], &b))) { *wrong = [NSString stringWithFormat:@"`end` %@.", bad]; return 0; }
+        if (args[@"on"] && ![args[@"on"] isKindOfClass:NSNumber.class]) { *wrong = @"`on` must be true or false."; return 0; }
+        BOOL on = args[@"on"] ? [args[@"on"] boolValue] : YES;
+        if ((on || args[@"start"] || args[@"end"]) && b - a < 0.1) { *wrong = @"`end` must be at least 0.1 seconds after `start`."; return 0; }
+        callNumbers[0] = a; callNumbers[1] = b; callNumbers[2] = on;
+        did = on ? [NSString stringWithFormat:@"Looping from %@ to %@.", barAt(a), barAt(b)] : @"Turned the loop off.";
+        return LOOP;
+    }
+    if ([name isEqual:@"play"]) {
+        if (!tracks.count) { *wrong = @"There is nothing to play yet."; return 0; }
+        double at = head;
+        NSString *bad = args[@"at"] ? position(args[@"at"], &at) : nil;
+        if (bad) { *wrong = [NSString stringWithFormat:@"`at` %@.", bad]; return 0; }
+        callNumbers[0] = at;
+        did = @"Playing.";
+        return PLAY;
+    }
+    if ([name isEqual:@"stop"]) { did = @"Stopped."; return STOP; }
+    if ([name isEqual:@"import_sample"]) {
+        uint64_t number = NSDate.date.timeIntervalSince1970*1000;
+        while ([NSFileManager.defaultManager fileExistsAtPath:file(@(number)).path]) number++;
+        if (![NSFileManager.defaultManager moveItemAtURL:call->url toURL:file(@(number)) error:nil]) { *wrong = @"The sample could not be saved."; return 0; }
+        [samples addObject:with(call->sample, @{@"id":@(number)})];
+        if (!save()) {
+            [samples removeLastObject];
+            [NSFileManager.defaultManager removeItemAtURL:file(@(number)) error:nil];
+            *wrong = @"The day could not be saved.";
+        }
+        did = [NSString stringWithFormat:@"Added %@ to the samples.", takeName(samples.count - 1)];
+        return CATCH_UP;
+    }
+    *wrong = @"There is no such tool.";
+    return 0;
+}
+
+static void finish(NSString *text, BOOL failed) {
+    call->text = text;
+    call->failed = failed;
+    dispatch_semaphore_signal(call->done);
+    call = nil;
+    planned = nil;
+    earlier = nil;
+    undoing = NO;
+}
+// Becomes readable when a call is waiting.
+uint64_t jam_agent_bell(void) {
+    if (bell[0] < 0) {
+        calls = [NSMutableArray new];
+        if (pipe(bell)) return 0;
+        fcntl(bell[0], F_SETFL, O_NONBLOCK);
+        fcntl(bell[1], F_SETFL, O_NONBLOCK);
+    }
+    return bell[0];
+}
+// Take the next call and say what it needs, telling it what only the interface knows. `busy` is
+// 1 recording, 2 something held by the pointer, 3 exporting.
+uint64_t jam_agent_next(uint64_t busy, uint64_t status, uint64_t sel, double head) {
+    char used[64];
+    while (read(bell[0], used, sizeof used) > 0) {}
+    @synchronized (calls) {
+        while (!call && calls.count) {
+            if (calls[0]->state == WAITING) { call = calls[0]; call->state = TAKEN; }
+            [calls removeObjectAtIndex:0];
+        }
+    }
+    if (!call) return NO_CALL;
+    NSString *wrong = nil;
+    uint64_t next = begin(busy, status, sel, head, &wrong);
+    if (!wrong && next != ANSWERED) return next;
+    // A failed save still has to be shown as it is.
+    BOOL changed = wrong && next == CATCH_UP;
+    if (wrong) { finish(wrong, YES); did = nil; }
+    else finish(did, NO);
+    if (changed) return CATCH_UP;
+    did = nil;
+    return ANSWERED;
+}
+double jam_agent_number(uint64_t i) { return callNumbers[i]; }
+uint64_t jam_agent_apply(void) {
+    if (undoing) [history removeLastObject]; else remember(YES);
+    tracks = planned;
+    return save() ? 0 : 1;
+}
+// Tell the agent how it went, `error` being the interface's own error number.
+void jam_agent_done(uint64_t error) {
+    if (!call) return;
+    if (error) {
+        finish(error == 1 ? @"The day could not be saved." : @"The sound could not be played. Check the day's WAV files and the audio output.", YES);
+        return;
+    }
+    NSMutableDictionary *facts = [@{@"done":did} mutableCopy];
+    if (earlier) {
+        NSMutableDictionary *was = [NSMutableDictionary new];
+        for (NSDictionary *t in earlier) was[t[@"id"]] = t;
+        NSMutableArray *changed = [NSMutableArray new];
+        for (NSDictionary *t in tracks) {
+            if (![was[t[@"id"]] isEqual:t]) [changed addObject:clipFacts(t)];
+            [was removeObjectForKey:t[@"id"]];
+        }
+        if (changed.count) facts[@"clips_now"] = changed;
+        if (was.count) facts[@"clips_removed"] = was.allKeys;
+    }
+    finish(say(facts), NO);
+}
+// What the last call did, as UTF-8, or nothing if it changed nothing.
+uint64_t jam_agent_did(uint8_t *out, uint64_t cap) {
+    NSData *text = [did ?: @"" dataUsingEncoding:NSUTF8StringEncoding];
+    NSUInteger n = MIN(cap, text.length);
+    memcpy(out, text.bytes, n);
+    return n;
+}
+
+// Whether agents may connect: 0 off, 1 on, 2 the port is taken. Ask for 0 off, 1 on, or 2 as
+// it was last time. JAM_PORT turns it on for that run only.
+uint64_t jam_agents(uint64_t want) {
+    static NSString *const key = @"agents";
+    BOOL trial = NSProcessInfo.processInfo.environment[@"JAM_PORT"] != nil;
+    if (want == 2) want = trial || [NSUserDefaults.standardUserDefaults boolForKey:key];
+    else if (!trial) [NSUserDefaults.standardUserDefaults setBool:want forKey:key];
+    if (!want) { jam_serve_stop(); return 0; }
+    jam_agent_bell();
+    return jam_serve() ? 1 : 2;
+}
+// Copy what an agent needs to connect: 0 the address, 1 the command for Claude Code.
+void jam_agent_copy(uint64_t what) {
+    NSString *text = what ? [NSString stringWithFormat:@"claude mcp add --transport http --scope user jamjamjam %@", jam_address()] : jam_address();
+    [NSPasteboard.generalPasteboard clearContents];
+    [NSPasteboard.generalPasteboard setString:text forType:NSPasteboardTypeString];
+}
+
+// --- Sound for agents, off the main thread ---
+
+// Convert any sound file macOS can read to a mono take in a temporary file.
+static NSURL *convert(NSString *path, NSString **wrong) {
+    AVAudioFile *from = [[AVAudioFile alloc] initForReading:[NSURL fileURLWithPath:path] error:nil];
+    if (!from || from.length <= 0) { *wrong = @"That file cannot be read as sound."; return nil; }
+    AVAudioFormat *in = from.processingFormat;
+    if (from.length/in.sampleRate > 1200) { *wrong = @"That file is longer than 20 minutes."; return nil; }
+    AVAudioFormat *single = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:in.sampleRate channels:1];
+    AVAudioFormat *out = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:RATE channels:1];
+    AVAudioConverter *converter = [[AVAudioConverter alloc] initFromFormat:single toFormat:out];
+    NSURL *url = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:[NSUUID.UUID.UUIDString stringByAppendingString:@".wav"]]];
+    AVAudioFile *to = [[AVAudioFile alloc] initForWriting:url settings:@{AVFormatIDKey:@(kAudioFormatLinearPCM), AVSampleRateKey:@(RATE),
+        AVNumberOfChannelsKey:@1, AVLinearPCMBitDepthKey:@16, AVLinearPCMIsFloatKey:@NO, AVLinearPCMIsBigEndianKey:@NO}
+        commonFormat:AVAudioPCMFormatFloat32 interleaved:NO error:nil];
+    AVAudioPCMBuffer *source = [[AVAudioPCMBuffer alloc] initWithPCMFormat:in frameCapacity:8192];
+    AVAudioPCMBuffer *mono = [[AVAudioPCMBuffer alloc] initWithPCMFormat:single frameCapacity:8192];
+    AVAudioPCMBuffer *ready = [[AVAudioPCMBuffer alloc] initWithPCMFormat:out frameCapacity:8192];
+    BOOL ok = converter && to;
+    __block BOOL broken = NO;
+    while (ok) {
+        AVAudioConverterOutputStatus state = [converter convertToBuffer:ready error:nil withInputFromBlock:^AVAudioBuffer *(AVAudioPacketCount want, AVAudioConverterInputStatus *status) {
+            if (from.framePosition >= from.length) { *status = AVAudioConverterInputStatus_EndOfStream; return nil; }
+            if (![from readIntoBuffer:source error:nil] || !source.frameLength) { broken = YES; *status = AVAudioConverterInputStatus_EndOfStream; return nil; }
+            for (AVAudioFrameCount i=0; i<source.frameLength; i++) {
+                float sum = 0;
+                for (AVAudioChannelCount c=0; c<in.channelCount; c++) sum += source.floatChannelData[c][i];
+                mono.floatChannelData[0][i] = sum/in.channelCount;
+            }
+            mono.frameLength = source.frameLength;
+            *status = AVAudioConverterInputStatus_HaveData;
+            return mono;
+        }];
+        if (state == AVAudioConverterOutputStatus_Error || broken) ok = NO;
+        else if (ready.frameLength && ![to writeFromBuffer:ready error:nil]) ok = NO;
+        if (state == AVAudioConverterOutputStatus_EndOfStream) break;
+    }
+    to = nil;
+    if (ok) return url;
+    [NSFileManager.defaultManager removeItemAtURL:url error:nil];
+    *wrong = @"That file could not be converted.";
+    return nil;
+}
+static double decibels(double x) { return round(20*log10(MAX(x, 1e-5))*10)/10; }
+// How loud a sample is, where its sound begins and ends, and where notes or hits start.
+static NSString *hear(NSURL *url) {
+    AVAudioFile *audio = [[AVAudioFile alloc] initForReading:url error:nil];
+    double rate = audio.processingFormat.sampleRate;
+    if (!audio || audio.length <= 0) return nil;
+    NSUInteger hop = rate*0.005, count = (audio.length + hop - 1)/hop;
+    NSMutableData *room = [NSMutableData dataWithLength:count*sizeof(double)];
+    double *power = room.mutableBytes, peak = 0, total = 0;
+    AVAudioPCMBuffer *buf = [[AVAudioPCMBuffer alloc] initWithPCMFormat:audio.processingFormat frameCapacity:65536];
+    for (int64_t at=0; at < audio.length && [audio readIntoBuffer:buf error:nil] && buf.frameLength; at += buf.frameLength)
+        for (AVAudioFrameCount i=0; i<buf.frameLength; i++) {
+            double x = buf.floatChannelData[0][i];
+            peak = MAX(peak, fabs(x));
+            total += x*x;
+            power[(at + i)/hop] += x*x;
+        }
+    double loudest = 0;
+    for (NSUInteger k=0; k<count; k++) { power[k] = sqrt(power[k]/hop); loudest = MAX(loudest, power[k]); }
+    // Anything 40 dB under the loudest moment counts as silence.
+    double floor = MAX(loudest/100, 1e-4);
+    NSUInteger first = 0, last = count;
+    while (first < count && power[first] < floor) first++;
+    while (last > first && power[last - 1] < floor) last--;
+    NSMutableArray *hits = [NSMutableArray new];
+    NSUInteger free = 0;
+    for (NSUInteger k=first; k<last; k++) {
+        // A hit is a jump to twice the level of the 30 ms before it, 60 ms or more after the last.
+        double before = 0, now = MAX(power[k], k + 1 < count ? power[k + 1] : 0);
+        for (NSUInteger j=k > 6 ? k - 6 : 0; j<k; j++) before = MAX(before, power[j]);
+        if (k < free || now < floor*3 || (k && now < before*2)) continue;
+        double top = 0;
+        for (NSUInteger j=k; j<MIN(count, k + 10); j++) top = MAX(top, power[j]);
+        [hits addObject:@{@"at":@(tidy(MIN(k*hop/rate, audio.length/rate))), @"level_db":@(decibels(top))}];
+        free = k + 12;
+        if (hits.count == 200) break;
+    }
+    return say(@{@"length":@(tidy(audio.length/rate)), @"peak_db":@(decibels(peak)), @"average_db":@(decibels(sqrt(total/audio.length))),
+        @"silent":@(loudest < 1e-4), @"sound_starts":@(tidy(first*hop/rate)), @"sound_ends":@(tidy(MIN(last*hop, (NSUInteger)audio.length)/rate)), @"hits":hits});
+}
+
+// Called by server.m on the caller's own thread.
+NSString *jam_tool(NSString *name, NSDictionary *args, BOOL *failed) {
+    extern NSArray *jam_tools(void);
+    if (![[jam_tools() valueForKey:@"name"] containsObject:name]) return nil;
+    AgentCall *mine = [AgentCall new];
+    mine->name = name;
+    mine->args = args;
+    mine->done = dispatch_semaphore_create(0);
+    *failed = YES;
+    if ([name isEqual:@"import_sample"]) {
+        NSString *path = args[@"path"], *wrong = nil;
+        if (![path isKindOfClass:NSString.class] || !path.stringByExpandingTildeInPath.isAbsolutePath) return @"`path` must be the full path of a sound file.";
+        mine->url = convert(path.stringByExpandingTildeInPath, &wrong);
+        if (!mine->url) return wrong;
+        mine->sample = describe(@0, mine->url);
+        if (!mine->sample) return @"That file has no sound in it.";
+    }
+    @synchronized (calls) { [calls addObject:mine]; }
+    write(bell[1], "!", 1);
+    if (dispatch_semaphore_wait(mine->done, dispatch_time(DISPATCH_TIME_NOW, 10*NSEC_PER_SEC))) {
+        BOOL late = NO;
+        @synchronized (calls) { if (mine->state == WAITING) { mine->state = GIVEN_UP; late = YES; } }
+        if (late) mine->text = @"jamjamjam did not answer, so nothing was changed. Try again.";
+        // It has begun, so it will finish.
+        else dispatch_semaphore_wait(mine->done, DISPATCH_TIME_FOREVER);
+        if (late) mine->failed = YES;
+    }
+    *failed = mine->failed;
+    if ([name isEqual:@"import_sample"]) [NSFileManager.defaultManager removeItemAtURL:mine->url error:nil];
+    if ([name isEqual:@"inspect_sample"] && !mine->failed) {
+        NSString *heard = hear(mine->url);
+        *failed = !heard;
+        return heard ?: @"The WAV file of that sample cannot be read.";
+    }
+    return mine->text;
+}
+
+NSString *jam_tool_guide(void) {
+    return @"jamjamjam is a small multitrack audio journal with one session per day of January 2027. The user is working in its window; "
+        "you are there to help, so do what was asked and leave the rest of the arrangement alone. Tools act on the day the user has open. "
+        "Start with get_day, and read it again if some time has passed, since the user edits too. Pass its `day` to the other tools: they refuse if the user has moved to another day.\n"
+        "A sample is a recording. A clip plays part or all of one, at a place on a layer. The app labels samples TAKE 01, TAKE 02 and so on, and layers LAYER 1, LAYER 2; use the same words with the user. "
+        "Positions on the timeline are seconds (\"4.5\") or bar:beat (\"3:1\" is the first beat of bar 3, \"3:2.5\" is halfway through its second beat). Prefer bar:beat when working to the tempo. "
+        "Edits never alter recordings. Each edit to clips is one step the user can undo with Command-Z. "
+        "You cannot record, export, delete samples or change the open day; ask the user to do that in the app.";
+}
+static NSDictionary *tool(NSString *name, NSString *title, NSString *about, NSDictionary *fields, NSArray *needed, BOOL reads, BOOL destroys) {
+    NSMutableDictionary *all = [fields mutableCopy];
+    if (![name isEqual:@"get_day"]) {
+        all[@"day"] = @{@"type":@"integer", @"description":@"The day from get_day."};
+        needed = [@[@"day"] arrayByAddingObjectsFromArray:needed];
+    }
+    return @{@"name":name, @"title":title, @"description":about,
+        @"inputSchema":@{@"type":@"object", @"properties":all, @"required":needed, @"additionalProperties":@NO},
+        @"annotations":@{@"title":title, @"readOnlyHint":@(reads), @"destructiveHint":@(destroys), @"openWorldHint":@NO}};
+}
+NSArray *jam_tools(void) {
+    static NSArray *all;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSDictionary *(^place)(NSString *) = ^(NSString *about) { return @{@"type":@"string", @"description":[about stringByAppendingString:@" Seconds or bar:beat."]}; };
+        NSDictionary *(^whole)(NSString *) = ^(NSString *about) { return @{@"type":@"integer", @"description":about}; };
+        NSDictionary *(^list)(NSDictionary *, NSString *) = ^(NSDictionary *item, NSString *about) { return @{@"type":@"array", @"minItems":@1, @"items":item, @"description":about}; };
+        NSDictionary *(^object)(NSDictionary *, NSArray *) = ^(NSDictionary *fields, NSArray *needed) { return @{@"type":@"object", @"properties":fields, @"required":needed, @"additionalProperties":@NO}; };
+        NSDictionary *spot = @{@"type":@"string"};
+        all = @[
+            tool(@"get_day", @"Read the open day", @"Read the day the user has open: tempo, layers and their clips, samples, loop, playhead and the clip the user has selected. Start here.", @{}, @[], YES, NO),
+            tool(@"inspect_sample", @"Listen to a sample", @"Measure a sample: loudness, where its sound starts and ends, and the time of each hit or note in seconds from its start (at most 10 ms early, never late). Use it to trim silence, or to chop a take and put its hits on the beat.",
+                @{@"sample":whole(@"The sample's number.")}, @[@"sample"], YES, NO),
+            tool(@"import_sample", @"Import a sound file", @"Copy a sound file on this Mac into the day's samples, as mono. It is not placed on the timeline. Samples cannot be deleted in the app, so import only what is wanted.",
+                @{@"path":@{@"type":@"string", @"description":@"Full path of a WAV, AIFF, MP3, M4A or other sound file."}}, @[@"path"], NO, NO),
+            tool(@"place_clips", @"Place clips", @"Put samples, or parts of them, on the timeline. One call can lay out a whole pattern and is one undo step. To copy a clip, use its sample, from and to.",
+                @{@"clips":list(object(@{@"sample":whole(@"The sample's number."), @"at":list(spot, @"Every place to put it, each in seconds or bar:beat."),
+                    @"from":@{@"type":@"number", @"description":@"Where in the sample to begin, in seconds. Its start if left out."}, @"to":@{@"type":@"number", @"description":@"Where in the sample to end, in seconds. Its end if left out."},
+                    @"layer":whole(@"Layer number. A number past the last makes a new layer, as does leaving this out.")}, @[@"sample", @"at"]), @"What to place.")}, @[@"clips"], NO, NO),
+            tool(@"move_clips", @"Move clips", @"Move clips in time, to other layers, or both. One undo step. Empty layers close up afterwards.",
+                @{@"moves":list(object(@{@"clip":whole(@"The clip's number."), @"at":place(@"Its new start."), @"layer":whole(@"Its new layer. A number past the last makes a new one.")}, @[@"clip"]), @"The moves.")}, @[@"moves"], NO, NO),
+            tool(@"crop_clip", @"Crop a clip", @"Set where a clip starts and ends on the timeline without shifting its sound. It can also be opened back out as far as its sample goes.",
+                @{@"clip":whole(@"The clip's number."), @"start":place(@"New start on the timeline."), @"end":place(@"New end on the timeline.")}, @[@"clip"], NO, NO),
+            tool(@"split_clip", @"Split a clip", @"Cut a clip in place. The first part keeps the clip's number.",
+                @{@"clip":whole(@"The clip's number."), @"at":list(spot, @"Every place on the timeline to cut, each in seconds or bar:beat.")}, @[@"clip", @"at"], NO, NO),
+            tool(@"delete_clips", @"Remove clips", @"Take clips off the timeline. Their samples stay.", @{@"clips":list(@{@"type":@"integer"}, @"Clip numbers.")}, @[@"clips"], NO, YES),
+            tool(@"mute_layer", @"Mute a layer", @"Mute or unmute a whole layer.", @{@"layer":whole(@"Layer number."), @"muted":@{@"type":@"boolean"}}, @[@"layer", @"muted"], NO, NO),
+            tool(@"set_tempo", @"Set the tempo", @"Set the day's tempo or bar length. This moves the grid, not the clips, and does not stretch sound. Not an undo step.",
+                @{@"bpm":@{@"type":@"number", @"description":@"20 to 300."}, @"beats_per_bar":whole(@"2 to 7.")}, @[], NO, NO),
+            tool(@"set_loop", @"Set the loop", @"Set the loop region and switch it on or off. What is left out stays as it is, and the loop comes on.",
+                @{@"start":place(@"Loop start."), @"end":place(@"Loop end."), @"on":@{@"type":@"boolean"}}, @[], NO, NO),
+            tool(@"set_status", @"Set the day's status", @"Set the status shown on the calendar. Automatic follows the date.",
+                @{@"status":@{@"type":@"string", @"enum":@[@"automatic", @"upcoming", @"current", @"in-progress", @"done", @"past-due"]}}, @[@"status"], NO, NO),
+            tool(@"play", @"Play", @"Play the day out loud for the user, from the playhead or a given place.", @{@"at":place(@"Where to start.")}, @[], NO, NO),
+            tool(@"stop", @"Stop", @"Stop playback where it is. This never stops a recording.", @{}, @[], NO, NO),
+            tool(@"undo", @"Undo an agent change", @"Undo the last change to the clips, if an agent made it. The user's own changes are left for them to undo.", @{}, @[], NO, NO)];
+    });
+    return all;
 }

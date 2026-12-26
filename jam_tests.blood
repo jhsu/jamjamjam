@@ -143,3 +143,155 @@ test "a day exports only when something in it can be heard" {
     assert !can_export(s)
     assert !can_export(Studio {})
 }
+
+test "Koala opening, closing and crashing shows in the notices" {
+    let s = Studio { error: 10 }
+    see_koala(mut s, KOALA_OPENING, false)
+    assert s.error == 10
+    see_koala(mut s, KOALA_ON, false)
+    assert s.error == 0 && s.koala == KOALA_ON
+    // Only a change is news.
+    s.error = 4
+    see_koala(mut s, KOALA_ON, true)
+    assert s.error == 4
+    see_koala(mut s, KOALA_CRASHED, false)
+    assert s.error == 13
+    see_koala(mut s, KOALA_OPENING, false)
+    see_koala(mut s, KOALA_ON, true)
+    assert s.error == 14
+    see_koala(mut s, KOALA_OFF, false)
+    see_koala(mut s, KOALA_NOT_OPENED, false)
+    assert s.error == 12
+}
+
+test "a clip is cropped by its ends, within its sample" {
+    let s = sample_day()
+    let g = frame(s)
+    s.snap = false
+    // The 6 s clip runs from x = 100 to 300.
+    assert edge_at(s, g, 0, 102.0) is .Some(false)
+    assert edge_at(s, g, 0, 298.0) is .Some(true)
+    assert edge_at(s, g, 0, 200.0) is .None
+    trim_grab(mut s, 0, false, spot(s, g, 100.0, RULER + 10.0, false))
+    trim_move(mut s, spot(s, g, 102.0, RULER + 10.0, false))
+    assert s.trim is .Some(a) && !a.moved
+    trim_move(mut s, spot(s, g, 200.0, RULER + 10.0, false))
+    assert s.trim is .Some(b) && near(b.start, 6.0) && near(b.from, 3.0) && near(b.length, 3.0)
+    // There is no sound before the start of the sample, or past the other end.
+    trim_move(mut s, spot(s, g, 10.0, RULER + 10.0, false))
+    assert s.trim is .Some(c) && near(c.start, 3.0) && near(c.from, 0.0) && near(c.length, 6.0)
+    trim_move(mut s, spot(s, g, 900.0, RULER + 10.0, false))
+    assert s.trim is .Some(d) && near(d.length, MIN_CLIP) && near(d.start + d.length, 9.0)
+
+    trim_grab(mut s, 0, true, spot(s, g, 300.0, RULER + 10.0, false))
+    trim_move(mut s, spot(s, g, 200.0, RULER + 10.0, false))
+    assert s.trim is .Some(e) && near(e.start, 3.0) && near(e.from, 0.0) && near(e.length, 3.0)
+    trim_move(mut s, spot(s, g, 900.0, RULER + 10.0, false))
+    assert s.trim is .Some(f) && near(f.length, 6.0)
+}
+
+test "splitting needs the playhead inside a clip" {
+    let s = sample_day()
+    s.head = 5.0
+    assert can_split(s)
+    s.sel = .Some(1)
+    assert !can_split(s)
+    s.sel = .Some(0)
+    assert can_split(s)
+    s.head = 3.0
+    assert !can_split(s)
+    s.head = 9.0
+    assert !can_split(s)
+}
+
+test "cropping keeps the part inside the loop region" {
+    let s = sample_day()
+    s.loop_a = 4.0
+    s.loop_b = 7.0
+    assert cropped(s) is .None
+    s.sel = .Some(0)
+    s.clips[0].from = 2.0
+    assert cropped(s) is .Some(a) && a.start == 4.0 && a.from == 3.0 && a.length == 3.0
+    // Nothing to remove, and nothing left.
+    s.loop_a = 0.0
+    s.loop_b = 20.0
+    assert cropped(s) is .None
+    s.loop_a = 10.0
+    assert cropped(s) is .None
+}
+
+test "the grid follows tempo, bar length and zoom" {
+    // Two bars every four seconds.
+    let s = Studio { bpm: 120.0, beats: 4, span: 30.0 }
+    assert grid_unit(s) == 4 && sixteenths(s, 4) == 0.5
+    // 15 bars are too many to number one by one.
+    assert label_unit(s) == 32
+    s.span = 4.0
+    assert grid_unit(s) == 1 && label_unit(s) == 4
+    s.span = MAX_SPAN
+    assert grid_unit(s) % 16 == 0 && s.span / sixteenths(s, grid_unit(s)) <= 64.0
+    s.beats = 3
+    s.span = 60.0
+    assert grid_unit(s) == 12
+
+    assert bar_beat(s, 0.0) == "1.1"
+    assert bar_beat(s, 1.0) == "1.3"
+    assert bar_beat(s, 1.5) == "2.1"
+    s.bpm = 90.0
+    assert bar_beat(s, sixteenths(s, 12 * 7)) == "8.1"
+}
+
+test "things snap to the beat at the day's tempo" {
+    let s = sample_day()
+    s.bpm = 100.0
+    // Beats are 0.6 s apart.
+    assert near(snapped(s, 16.75, 3.0, .Some(1)), 16.8)
+    s.bpm = 120.0
+    assert near(snapped(s, 16.45, 3.0, .Some(1)), 16.5)
+    // The playhead does not catch on itself while it is dragged.
+    s.head = 16.4
+    assert near(snapped(s, 16.41, 0.0, .None), 16.4)
+    s.scrub = true
+    assert near(snapped(s, 16.41, 0.0, .None), 16.5)
+}
+
+test "a tempo is typed a character at a time" {
+    let typed = 0u64
+    for ch in [57u64, 50, 46, 53] { typed = (typed << 8) | ch }
+    assert typed_text(typed) == "92.5"
+    assert typed_tempo(typed) is .Some(a) && a == 92.5
+    assert typed_text(typed >> 8) == "92."
+    assert typed_tempo(typed >> 8) is .Some(b) && b == 92.0
+    assert typed_tempo(0) is .None
+    assert typed_tempo(46) is .None
+    // Out of range goes to the nearest end.
+    assert typed_tempo(57) is .Some(c) && c == MIN_BPM
+    assert typed_tempo((57 << 16) | (57 << 8) | 57) is .Some(d) && d == MAX_BPM
+    assert tempo_text(120.0) == "120" && tempo_text(92.5) == "92.5"
+}
+
+test "agents wait while the user is recording, moving something or exporting" {
+    let s = sample_day()
+    let g = frame(s)
+    assert busy(s) == 0
+    s.playing = true
+    assert busy(s) == 0
+    loop_grab(mut s, .New, spot(s, g, 400.0, 5.0, false))
+    assert busy(s) == 2
+    s.loop_drag = .None
+    trim_grab(mut s, 0, false, spot(s, g, 100.0, RULER + 10.0, false))
+    assert busy(s) == 2
+    s.trim = .None
+    s.exporting = 1
+    assert busy(s) == 3
+    s.exporting = 0
+    s.recording = true
+    assert busy(s) == 1
+}
+
+test "what an agent did shows in the footer unless something is wrong" {
+    let s = Studio { agent_did: "Placed 4 clips." }
+    assert notice(s) == "Placed 4 clips."
+    s.error = 5
+    assert notice(s).starts_with("Playback failed")
+}
