@@ -91,6 +91,7 @@ static BOOL laneMuted(NSUInteger lane, NSUInteger except, BOOL fallback) {
 static double gainOf(NSDictionary *t) { return t[@"gain"] ? [t[@"gain"] doubleValue] : 0.0; }
 static double fadeInOf(NSDictionary *t) { return t[@"fadeIn"] ? [t[@"fadeIn"] doubleValue] : 0.0; }
 static double fadeOutOf(NSDictionary *t) { return t[@"fadeOut"] ? [t[@"fadeOut"] doubleValue] : 0.0; }
+static double stretchOf(NSDictionary *t) { return t[@"stretch"] ? MAX(1.0/16.0, MIN(16.0, [t[@"stretch"] doubleValue])) : 1.0; }
 static BOOL soloOf(NSDictionary *t) { return [t[@"solo"] boolValue]; }
 static double laneGain(NSUInteger lane, NSUInteger except, double fallback) {
     for (NSUInteger i=0; i<tracks.count; i++)
@@ -112,7 +113,8 @@ static BOOL clipAudible(NSDictionary *t, BOOL soloed) {
 // Two clips are continuous when they meet on the same layer, sample and offset.
 static BOOL continues(NSDictionary *a, NSDictionary *b) {
     if (laneOf(a) != laneOf(b) || [a[@"sample"] unsignedIntegerValue] != [b[@"sample"] unsignedIntegerValue]) return NO;
-    double end = [a[@"start"] doubleValue] + lengthOf(a), offset = offsetOf(a) + lengthOf(a);
+    if (fabs(stretchOf(a) - stretchOf(b)) > 1e-4) return NO;
+    double end = [a[@"start"] doubleValue] + lengthOf(a), offset = offsetOf(a) + lengthOf(a) / stretchOf(a);
     return fabs([b[@"start"] doubleValue] - end) < 0.5 / 44100 && fabs(offsetOf(b) - offset) < 0.5 / 44100;
 }
 static BOOL continuesFromAny(NSArray *list, NSUInteger i) {
@@ -398,6 +400,7 @@ double jam_info(uint64_t i, uint64_t field) {
     if (field == 11) return fadeOutOf(t);
     if (field == 12) return gainOf(t);
     if (field == 13) return soloOf(t) ? 1.0 : 0.0;
+    if (field == 14) return stretchOf(t);
     return lengthOf(t);
 }
 // Where the clip with this number is, or the number of clips if it is gone.
@@ -432,11 +435,12 @@ static void split(NSUInteger i, double at) {
     NSDictionary *t = tracks[i];
     double rate = [[AVAudioFile alloc] initForReading:file(samples[[t[@"sample"] unsignedIntegerValue]][@"id"]) error:nil].processingFormat.sampleRate ?: 44100;
     // On a whole frame, so that the parts meet exactly.
+    double stretch = stretchOf(t);
     double start = [t[@"start"] doubleValue], first = llround((at - start)*rate)/rate, rest = lengthOf(t) - first;
     if (first < MIN_CLIP || rest < MIN_CLIP) return;
     // A fade belongs to an outside edge, so the cut between the parts has none.
     tracks[i] = with(t, @{@"offset":@(offsetOf(t)), @"length":@(first), @"fadeOut":@0});
-    [tracks addObject:with(t, @{@"id":@(nextClip++), @"start":@(start + first), @"offset":@(offsetOf(t) + first), @"length":@(rest), @"fadeIn":@0})];
+    [tracks addObject:with(t, @{@"id":@(nextClip++), @"start":@(start + first), @"offset":@(offsetOf(t) + first / stretch), @"length":@(rest), @"fadeIn":@0})];
 }
 static void addClip(uint64_t sample, double at, NSUInteger lane) {
     [tracks addObject:@{@"id":@(nextClip++), @"sample":@(sample), @"start":@(at), @"lane":@(lane), @"mute":@(laneMuted(lane, NSNotFound, NO)),
@@ -545,6 +549,92 @@ static Frame frameAt(Span span, Frame delta) {
 static Playback *playback;
 
 // Reuse open files across edits. Only the worker touches their read cursors.
+// --- Time-stretched sample cache ---
+
+static NSURL *stretchFolder(void) {
+    static NSURL *dir;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        dir = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:@"jamjamjam-stretch"] isDirectory:YES];
+        [NSFileManager.defaultManager createDirectoryAtURL:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    });
+    return dir;
+}
+static NSURL *stretchCacheFile(NSURL *source, double stretch) {
+    NSString *name = [NSString stringWithFormat:@"%llx-%@-%.4f.wav", (unsigned long long)source.path.hash, source.lastPathComponent, round(stretch * 10000) / 10000];
+    return [stretchFolder() URLByAppendingPathComponent:name];
+}
+// Render a pitch-preserving time-stretched copy of `source` to a temporary WAV.
+static NSURL *makeStretched(NSURL *source, double stretch) {
+    AVAudioFile *from = [[AVAudioFile alloc] initForReading:source error:nil];
+    if (!from || from.length <= 0 || from.processingFormat.sampleRate != RATE || from.processingFormat.channelCount != 1) return nil;
+    NSURL *dest = stretchCacheFile(source, stretch);
+    if ([NSFileManager.defaultManager fileExistsAtPath:dest.path]) return dest;
+    NSString *part = [dest.path stringByAppendingFormat:@".%d.part", getpid()];
+    [NSFileManager.defaultManager removeItemAtPath:part error:nil];
+    AVAudioFormat *format = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:RATE channels:1];
+    AVAudioEngine *mixer = [AVAudioEngine new];
+    AVAudioPlayerNode *player = [AVAudioPlayerNode new];
+    AVAudioUnitTimePitch *pitch = [AVAudioUnitTimePitch new];
+    pitch.rate = (float)(1.0 / stretch);
+    @try {
+        [mixer attachNode:player];
+        [mixer attachNode:pitch];
+        [mixer connect:player to:pitch format:format];
+        [mixer connect:pitch to:mixer.mainMixerNode format:format];
+        [mixer connect:mixer.mainMixerNode to:mixer.outputNode format:format];
+        if (![mixer enableManualRenderingMode:AVAudioEngineManualRenderingModeOffline format:format maximumFrameCount:4096 error:nil]) return nil;
+        if (![mixer startAndReturnError:nil]) return nil;
+        [player scheduleSegment:from startingFrame:0 frameCount:from.length atTime:nil completionHandler:nil];
+        [player play];
+        AVAudioFile *wav = [[AVAudioFile alloc] initForWriting:[NSURL fileURLWithPath:part] settings:@{
+            AVFormatIDKey:@(kAudioFormatLinearPCM), AVSampleRateKey:@(RATE), AVNumberOfChannelsKey:@1,
+            AVLinearPCMBitDepthKey:@32, AVLinearPCMIsFloatKey:@YES, AVLinearPCMIsBigEndianKey:@NO}
+            commonFormat:AVAudioPCMFormatFloat32 interleaved:NO error:nil];
+        if (!wav) { [mixer stop]; return nil; }
+        AVAudioPCMBuffer *buf = [[AVAudioPCMBuffer alloc] initWithPCMFormat:format frameCapacity:4096];
+        Frame target = llround((double)from.length * stretch), written = 0;
+        BOOL ok = YES;
+        while (written < target) {
+            AVAudioFrameCount want = (AVAudioFrameCount)MIN(4096, target - written);
+            if ([mixer renderOffline:want toBuffer:buf error:nil] != AVAudioEngineManualRenderingStatusSuccess || buf.frameLength == 0) { ok = NO; break; }
+            if (buf.frameLength > want) buf.frameLength = want;
+            if (![wav writeFromBuffer:buf error:nil]) { ok = NO; break; }
+            written += buf.frameLength;
+        }
+        wav = nil;
+        [mixer stop];
+        if (!ok || written <= 0) { [NSFileManager.defaultManager removeItemAtPath:part error:nil]; return nil; }
+        if (![NSFileManager.defaultManager moveItemAtURL:[NSURL fileURLWithPath:part] toURL:dest error:nil]) {
+            [NSFileManager.defaultManager removeItemAtPath:part error:nil];
+            return [NSFileManager.defaultManager fileExistsAtPath:dest.path] ? dest : nil;
+        }
+        return dest;
+    } @catch (NSException *e) {
+        [mixer stop];
+        [NSFileManager.defaultManager removeItemAtPath:part error:nil];
+        return nil;
+    }
+}
+static NSURL *stretchedURL(NSURL *source, double stretch, BOOL *ok) {
+    if (ok) *ok = YES;
+    if (fabs(stretch - 1.0) < 1e-4) return source;
+    static NSLock *lock;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ lock = [NSLock new]; });
+    [lock lock];
+    NSURL *out = nil;
+    @try {
+        NSURL *dest = stretchCacheFile(source, stretch);
+        if ([NSFileManager.defaultManager fileExistsAtPath:dest.path]) out = dest;
+        else out = makeStretched(source, stretch);
+    } @finally {
+        [lock unlock];
+    }
+    if (!out && ok) *ok = NO;
+    return out;
+}
+
 static BOOL updateVoices(void) {
     Playback *p = playback;
     if (!p) return YES;
@@ -555,7 +645,11 @@ static BOOL updateVoices(void) {
     for (NSUInteger i=0; i<tracks.count; i++) {
         NSDictionary *t = tracks[i];
         if (!clipAudible(t, soloed)) continue;
-        NSURL *url = file(samples[[t[@"sample"] unsignedIntegerValue]][@"id"]);
+        NSURL *source = file(samples[[t[@"sample"] unsignedIntegerValue]][@"id"]);
+        double stretch = stretchOf(t);
+        BOOL stretchOK = NO;
+        NSURL *url = stretchedURL(source, stretch, &stretchOK);
+        if (!url) return NO;
         Voice *v = [Voice new], *old = files[url];
         v->url = url;
         if (old) {
@@ -570,7 +664,7 @@ static BOOL updateVoices(void) {
         }
         double start = [t[@"start"] doubleValue];
         v->start = llround(start * RATE);
-        v->offset = llround(offsetOf(t) * RATE);
+        v->offset = llround(offsetOf(t) * RATE * stretch);
         v->end = MIN(llround((start + lengthOf(t)) * RATE), v->start + v->length - v->offset);
         Frame span = MAX(v->end - v->start, 0);
         Frame fin = llround(fadeInOf(t) * RATE), fout = llround(fadeOutOf(t) * RATE);
@@ -611,8 +705,9 @@ uint64_t jam_edit(uint64_t op, uint64_t i, double at, uint64_t lane, double offs
         if (i < count) split(i, at);
         else for (NSUInteger k=0; k<count; k++) split(k, at);
     } else if (op == 7) {
-        offset = MAX(0, MIN(offset, fullOf(tracks[i]) - MIN_CLIP));
-        length = MIN(MAX(length, MIN_CLIP), fullOf(tracks[i]) - offset);
+        double stretch = stretchOf(tracks[i]);
+        offset = MAX(0, MIN(offset, fullOf(tracks[i]) - MIN_CLIP / stretch));
+        length = MIN(MAX(length, MIN_CLIP), (fullOf(tracks[i]) - offset) * stretch);
         tracks[i] = with(tracks[i], @{@"start":@(at), @"offset":@(offset), @"length":@(length)});
     }
     else if (op == 3) {
@@ -674,16 +769,40 @@ uint64_t jam_layer_solo(uint64_t lane, uint64_t on) {
         if (laneOf(tracks[k]) == lane) tracks[k] = with(tracks[k], @{@"solo":@(want)});
     return saveEdit();
 }
+// Set a clip's time stretch (1 original, smaller shrinks, larger stretches), its timeline length and start.
+uint64_t jam_clip_stretch(uint64_t i, double stretch, double length, double start) {
+    if (!opened || i >= tracks.count) return 0;
+    NSDictionary *t = tracks[i];
+    double maxStretch = 16.0, minStretch = 1.0 / 16.0;
+    stretch = round(MAX(minStretch, MIN(maxStretch, stretch)) * 10000) / 10000;
+    (void)length;
+    double source = lengthOf(t) / stretchOf(t);
+    double full = fullOf(t), from = offsetOf(t), available = (full - from) * stretch;
+    if (available < MIN_CLIP) return 0;
+    length = MIN(MAX(source * stretch, MIN_CLIP), available);
+    if (start < 0) start = [t[@"start"] doubleValue];
+    if (fabs(stretch - stretchOf(t)) < 1e-9 && fabs(length - lengthOf(t)) < 1e-9 && fabs(start - [t[@"start"] doubleValue]) < 1e-9) return 0;
+    if (fabs(stretch - stretchOf(t)) > 1e-9) {
+        BOOL ok = NO;
+        stretchedURL(file(samples[[t[@"sample"] unsignedIntegerValue]][@"id"]), stretch, &ok);
+        if (!ok) return 17;
+    }
+    remember(NO);
+    tracks[i] = with(t, @{@"stretch":@(stretch), @"length":@(length), @"start":@(start)});
+    return saveEdit();
+}
+
 // Chop clip i in place. div 0 cuts at detected hits; otherwise every `div` sixteenths.
 uint64_t jam_chop(uint64_t i, uint64_t div) {
     if (!opened || i >= tracks.count) return 0;
     NSDictionary *t = tracks[i];
+    double stretch = stretchOf(t);
     double start = [t[@"start"] doubleValue], off = offsetOf(t), len = lengthOf(t), end = start + len;
     NSMutableArray<NSNumber *> *cuts = [NSMutableArray new];
     if (div == 0) {
         NSArray<NSNumber *> *hits = hitSeconds(file(samples[[t[@"sample"] unsignedIntegerValue]][@"id"]));
         for (NSNumber *h in hits) {
-            double at = start + (h.doubleValue - off);
+            double at = start + (h.doubleValue - off) * stretch;
             if (at >= end - MIN_CLIP) break;
             if (at > start + MIN_CLIP) [cuts addObject:@(at)];
         }
@@ -1299,12 +1418,16 @@ static BOOL render(NSArray<NSDictionary *> *clips, float gain, NSURL *out, float
         NSMutableArray<Voice *> *voices = [NSMutableArray new];
         Frame length = 0;
         for (NSDictionary *plan in clips) {
-            AVAudioFile *audio = [[AVAudioFile alloc] initForReading:plan[@"url"] error:nil];
+            double stretch = plan[@"stretch"] ? [plan[@"stretch"] doubleValue] : 1.0;
+            BOOL stretchOK = NO;
+            NSURL *url = stretchedURL(plan[@"url"], stretch, &stretchOK);
+            if (!url) return NO;
+            AVAudioFile *audio = [[AVAudioFile alloc] initForReading:url error:nil];
             if (!audio || audio.processingFormat.sampleRate != RATE || audio.processingFormat.channelCount != 1) return NO;
             Voice *v = [Voice new];
             v->audio = audio;
             v->start = llround([plan[@"start"] doubleValue] * RATE);
-            v->offset = llround([plan[@"offset"] doubleValue] * RATE);
+            v->offset = llround([plan[@"offset"] doubleValue] * RATE * stretch);
             v->end = MIN(llround(([plan[@"start"] doubleValue] + [plan[@"length"] doubleValue]) * RATE), v->start + audio.length - v->offset);
             if (v->end <= v->start) continue;
             Frame span = v->end - v->start;
@@ -1373,7 +1496,7 @@ static NSArray *clipPlan(void) {
         [clips addObject:@{@"url":file(samples[[t[@"sample"] unsignedIntegerValue]][@"id"]),
             @"start":@([t[@"start"] doubleValue]), @"offset":@(offsetOf(t)), @"length":@(lengthOf(t)),
             @"fadeIn":@(fadeInOf(t)), @"fadeOut":@(fadeOutOf(t)), @"gainDb":@(gainOf(t)),
-            @"skipIn":@(continuesFromAny(tracks, i)), @"skipOut":@(continuesToAny(tracks, i)),
+            @"stretch":@(stretchOf(t)), @"skipIn":@(continuesFromAny(tracks, i)), @"skipOut":@(continuesToAny(tracks, i)),
             @"layer":@(laneOf(t) + 1)}];
     }
     return clips;
@@ -1460,8 +1583,9 @@ static NSDictionary *moment(double t) { return @{@"seconds":@(tidy(t)), @"bar":b
 static NSDictionary *clipFacts(NSDictionary *t) {
     double from = offsetOf(t);
     return @{@"clip":t[@"id"], @"sample":@(takeNumber([t[@"sample"] unsignedIntegerValue])), @"layer":@(laneOf(t) + 1),
-        @"start":moment([t[@"start"] doubleValue]), @"length":@(tidy(lengthOf(t))), @"from":@(tidy(from)), @"to":@(tidy(from + lengthOf(t))),
-        @"fade_in":@(tidy(fadeInOf(t))), @"fade_out":@(tidy(fadeOutOf(t))), @"gain_db":@(tidy(gainOf(t))), @"solo":@(soloOf(t))};
+        @"start":moment([t[@"start"] doubleValue]), @"length":@(tidy(lengthOf(t))), @"from":@(tidy(from)), @"to":@(tidy(from + lengthOf(t) / stretchOf(t))),
+        @"stretch":@(tidy(stretchOf(t))), @"fade_in":@(tidy(fadeInOf(t))), @"fade_out":@(tidy(fadeOutOf(t))),
+        @"gain_db":@(tidy(gainOf(t))), @"solo":@(soloOf(t))};
 }
 static NSString *say(NSDictionary *facts) {
     NSData *data = [NSJSONSerialization dataWithJSONObject:facts options:NSJSONWritingSortedKeys|NSJSONWritingWithoutEscapingSlashes error:nil];
@@ -1616,16 +1740,17 @@ static NSString *cropClip(NSDictionary *args) {
     NSString *wrong = clipIn(args[@"clip"], &i);
     if (wrong) return wrong;
     NSDictionary *t = tracks[i];
+    double stretch = stretchOf(t);
     double start = [t[@"start"] doubleValue], a = start, b = start + lengthOf(t);
     if (!args[@"start"] && !args[@"end"]) return @"Give `start`, `end` or both.";
     if (args[@"start"] && (wrong = position(args[@"start"], &a))) return [NSString stringWithFormat:@"`start` %@.", wrong];
     if (args[@"end"] && (wrong = position(args[@"end"], &b))) return [NSString stringWithFormat:@"`end` %@.", wrong];
     // The sound there is on the timeline, cropped or not.
-    double first = start - offsetOf(t), last = first + fullOf(t);
+    double first = start - offsetOf(t) * stretch, last = first + fullOf(t) * stretch;
     a = MAX(a, MAX(0, first));
     b = MIN(b, last);
     if (b - a < MIN_CLIP) return [NSString stringWithFormat:@"That leaves nothing. The sound of this clip runs from %g to %g seconds on the timeline.", tidy(MAX(0, first)), tidy(last)];
-    tracks[i] = with(t, @{@"start":@(a), @"offset":@(MAX(0, a - first)), @"length":@(b - a)});
+    tracks[i] = with(t, @{@"start":@(a), @"offset":@(MAX(0, offsetOf(t) + (a - start) / stretch)), @"length":@(b - a)});
     did = [NSString stringWithFormat:@"Cropped a clip of %@.", takeName([t[@"sample"] unsignedIntegerValue])];
     return nil;
 }
@@ -1690,6 +1815,44 @@ static NSString *clipFade(NSDictionary *args) {
     }
     tracks[i] = with(t, @{@"fadeIn":@(fin), @"fadeOut":@(fout)});
     did = [NSString stringWithFormat:@"Set a clip of %@ to fade in %g s and out %g s.", takeName([t[@"sample"] unsignedIntegerValue]), fin, fout];
+    return nil;
+}
+static NSString *stretchClip(NSDictionary *args) {
+    NSUInteger i = 0;
+    NSString *wrong = clipIn(args[@"clip"], &i);
+    if (wrong) return wrong;
+    NSDictionary *t = tracks[i];
+    double source = lengthOf(t) / stretchOf(t), factor = stretchOf(t), start = [t[@"start"] doubleValue];
+    BOOL loop = NO;
+    if (args[@"loop"]) {
+        if (![args[@"loop"] isKindOfClass:NSNumber.class]) return @"`loop` must be true or false.";
+        loop = [args[@"loop"] boolValue];
+    }
+    if (!loop && !args[@"bars"] && !args[@"stretch"]) return @"Give `bars`, `stretch` or `loop`: true.";
+    if (source <= 0) return @"This clip has no sound to stretch.";
+    if (loop) {
+        if (loopB <= loopA) return @"There is no loop region set.";
+        factor = (loopB - loopA) / source;
+        start = loopA;
+    } else if (args[@"bars"]) {
+        double bars = 0;
+        if (![args[@"bars"] isKindOfClass:NSNumber.class] || number(args[@"bars"], &bars) || bars < 1 || bars > 64 || bars != floor(bars)) return @"`bars` must be a whole number from 1 to 64.";
+        factor = bars * beats * 60.0 / bpm / source;
+    } else if (args[@"stretch"]) {
+        double value = 0;
+        if (![args[@"stretch"] isKindOfClass:NSNumber.class] || number(args[@"stretch"], &value) || value < 0.0625 || value > 16) return @"`stretch` must be a number from 0.0625 to 16 (1 is original).";
+        factor = value;
+    }
+    factor = round(MAX(1.0 / 16, MIN(16.0, factor)) * 10000) / 10000;
+    double length = source * factor;
+    if (length < MIN_CLIP) return @"That would make the clip too short.";
+    if (fabs(factor - stretchOf(t)) > 1e-9) {
+        BOOL ok = NO;
+        stretchedURL(file(samples[[t[@"sample"] unsignedIntegerValue]][@"id"]), factor, &ok);
+        if (!ok) return @"That sample could not be time-stretched.";
+    }
+    tracks[i] = with(t, @{@"stretch":@(factor), @"length":@(length), @"start":@(start)});
+    did = [NSString stringWithFormat:@"Stretched a clip of %@ to %.2fx.", takeName([t[@"sample"] unsignedIntegerValue]), factor];
     return nil;
 }
 static NSString *deleteClips(NSDictionary *args) {
@@ -1770,6 +1933,7 @@ static uint64_t begin(uint64_t busy, uint64_t status, uint64_t sel, double head,
     if ([name isEqual:@"set_layer_gain"]) return plan(^{ return layerGain(args); }, wrong);
     if ([name isEqual:@"set_layer_solo"]) return plan(^{ return layerSolo(args); }, wrong);
     if ([name isEqual:@"set_clip_fade"]) return plan(^{ return clipFade(args); }, wrong);
+    if ([name isEqual:@"stretch_clip"]) return plan(^{ return stretchClip(args); }, wrong);
     if ([name isEqual:@"undo"]) {
         if (!history.count || ![agentSteps containsIndex:history.count - 1]) { *wrong = @"The last change to the clips was not made by an agent, so it is the user's to undo."; return 0; }
         earlier = [tracks copy];
@@ -2075,12 +2239,16 @@ static BOOL addPlanToBuffer(NSArray<NSDictionary *> *plan, float *dst, Frame tot
     AVAudioFormat *format = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:RATE channels:1];
     AVAudioPCMBuffer *scratch = [[AVAudioPCMBuffer alloc] initWithPCMFormat:format frameCapacity:4096];
     for (NSDictionary *p in plan) {
-        AVAudioFile *audio = [[AVAudioFile alloc] initForReading:p[@"url"] error:nil];
+        double stretch = p[@"stretch"] ? [p[@"stretch"] doubleValue] : 1.0;
+        BOOL stretchOK = NO;
+        NSURL *url = stretchedURL(p[@"url"], stretch, &stretchOK);
+        if (!url) return NO;
+        AVAudioFile *audio = [[AVAudioFile alloc] initForReading:url error:nil];
         if (!audio || audio.processingFormat.sampleRate != RATE || audio.processingFormat.channelCount != 1) return NO;
         Voice *v = [Voice new];
         v->audio = audio;
         v->start = llround([p[@"start"] doubleValue] * RATE);
-        v->offset = llround([p[@"offset"] doubleValue] * RATE);
+        v->offset = llround([p[@"offset"] doubleValue] * RATE * stretch);
         v->end = MIN(llround(([p[@"start"] doubleValue] + [p[@"length"] doubleValue]) * RATE), v->start + audio.length - v->offset);
         if (v->end <= v->start) continue;
         Frame span = v->end - v->start;
@@ -2348,7 +2516,7 @@ NSString *jam_tool_guide(void) {
         "A sample is a recording. A clip plays part or all of one, at a place on a layer. The app labels samples TAKE 01, TAKE 02 and so on, and layers LAYER 1, LAYER 2; use the same words with the user. "
         "Positions on the timeline are seconds (\"4.5\") or bar:beat (\"3:1\" is the first beat of bar 3, \"3:2.5\" is halfway through its second beat). Prefer bar:beat when working to the tempo. "
         "Edits never alter recordings. Each edit to clips is one step the user can undo with Command-Z. "
-        "You can balance the mix with set_layer_gain, set_layer_solo and set_clip_fade, inspect it with measure_mix, and render it to a WAV on this Mac with export_mix (optionally loudness-normalized to a LUFS target with a peak ceiling). "
+        "You can stretch clips to the tempo with stretch_clip, balance the mix with set_layer_gain, set_layer_solo and set_clip_fade, inspect it with measure_mix, and render it to a WAV on this Mac with export_mix (optionally loudness-normalized to a LUFS target with a peak ceiling). "
         "You cannot record, delete samples or change the open day; ask the user to do that in the app.";
 }
 static NSDictionary *tool(NSString *name, NSString *title, NSString *about, NSDictionary *fields, NSArray *needed, BOOL reads, BOOL destroys) {
@@ -2394,6 +2562,8 @@ NSArray *jam_tools(void) {
                 @{@"layer":whole(@"Layer number."), @"soloed":@{@"type":@"boolean"}}, @[@"layer", @"soloed"], NO, NO),
             tool(@"set_clip_fade", @"Fade a clip", @"Set a clip's fade in or fade out in seconds. Fades never alter the recording. Leave a field out to keep it; 0 clears it. One undo step.",
                 @{@"clip":whole(@"The clip's number."), @"fade_in":@{@"type":@"number", @"description":@"Seconds at the clip's start."}, @"fade_out":@{@"type":@"number", @"description":@"Seconds at the clip's end."}}, @[@"clip"], NO, NO),
+            tool(@"stretch_clip", @"Stretch a clip to tempo", @"Time-stretch a clip without changing its pitch. Give `bars` to fit its whole content to a number of bars at the current tempo, `stretch` as a factor (0.0625 to 16; 1 is original, smaller shrinks, larger stretches), or `loop`: true to fit to the loop region and move its start there. One undo step.",
+                @{@"clip":whole(@"The clip's number."), @"bars":whole(@"Bars to fit, 1 to 64."), @"stretch":@{@"type":@"number", @"description":@"Time factor 0.0625 to 16; 1 is unchanged."}, @"loop":@{@"type":@"boolean", @"description":@"Fit to the current loop region."}}, @[@"clip"], NO, NO),
             tool(@"measure_mix", @"Measure the mix", @"Measure the audible arrangement before mastering: integrated loudness in LUFS (BS.1770), sample peak and RMS in dBFS, silence, and each layer's peak, RMS and loudness. Read get_day first. Read-only.",
                 @{}, @[], YES, NO),
             tool(@"export_mix", @"Master and export a WAV", @"Render the audible arrangement to a 24-bit 44.1 kHz mono WAV at a full path. Without target_lufs it matches the app's raw export (turns down only if clipping). With target_lufs it normalizes integrated loudness and limits sample peaks to ceiling_db (default -1 dBFS). Not an undo step.",

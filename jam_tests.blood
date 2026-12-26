@@ -317,6 +317,34 @@ test "fades are pulled from a clip's corners, within the clip" {
     assert secs(0.25) == "0.25" && secs(1.0) == "1.00"
 }
 
+test "a stretched clip trims, crops and reports its factor" {
+    let s = sample_day()
+    let g = frame(s)
+    s.snap = false
+    // A 6 s clip at 2x stretch plays 3 s of the 6 s sample over 6 s of timeline.
+    s.clips[0].stretch = 2.0
+    s.clips[0].from = 1.0
+    assert near(stretch_source(s.clips[0]), 3.0)
+    // The end can stretch out to the rest of the sample: (6 - 1) * 2 = 10 s.
+    trim_grab(mut s, 0, true, spot(s, g, 300.0, RULER + 10.0, false))
+    trim_move(mut s, spot(s, g, 800.0, RULER + 10.0, false))
+    assert s.trim is .Some(a) && near(a.length, 10.0)
+    // The start cannot go before source zero: 3 - 1 * 2 = 1 s.
+    trim_grab(mut s, 0, false, spot(s, g, 100.0, RULER + 10.0, false))
+    trim_move(mut s, spot(s, g, 0.0, RULER + 10.0, false))
+    assert s.trim is .Some(b) && near(b.start, 1.0) && near(b.from, 0.0) && near(b.length, 8.0)
+    // Cropping to a loop maps timeline time back through the stretch.
+    s.clips[0].start = 3.0
+    s.clips[0].length = 6.0
+    s.clips[0].from = 1.0
+    s.clips[0].stretch = 2.0
+    s.loop_a = 4.0
+    s.loop_b = 7.0
+    s.sel = .Some(0)
+    assert cropped(s) is .Some(c) && near(c.start, 4.0) && near(c.length, 3.0) && near(c.from, 1.5)
+    assert factor_text(1.0) == "1.00x" && factor_text(1.25) == "1.25x" && factor_text(0.5) == "0.50x"
+}
+
 test "a layer's volume and solo show on its clips" {
     let s = sample_day()
     assert lane_gain(s, 0) == 0.0 && !lane_solo(s, 0) && !any_solo(s)

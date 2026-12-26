@@ -503,10 +503,10 @@ priv fn clip(s: Studio, mut v: ui.View<Msg>, g: Grid, id: str, c: Clip, selected
             // The part of the sample in view, as fractions of all of it.
             let whole = full1 - full0
             let from = (c.from / sample.length).to_f32()
-            let share = (c.length / sample.length).to_f32()
             let fin = std.num.min((c.fade_in.to_f64() / c.length * whole.to_f64()).to_f32(), w)
             let fout = std.num.min((c.fade_out.to_f64() / c.length * whole.to_f64()).to_f32(), w)
-            wave(mut v, sample, from + share * (x0 - full0) / whole, from + share * (x1 - full0) / whole, w, h - 17.0, color, fin, fout)
+            let heard = (c.length / c.stretch.to_f64() / sample.length).to_f32()
+            wave(mut v, sample, from + heard * (x0 - full0) / whole, from + heard * (x1 - full0) / whole, w, h - 17.0, color, fin, fout)
         }
     }
     // Handles for cropping, on the ends in view.
@@ -652,7 +652,8 @@ priv fn timeline(s: Studio, mut v: ui.View<Msg>, g: Grid) {
                 let sample = if d.from_bin { d.i } else { s.clips[d.i].sample }
                 let c = Clip { sample, start: d.at, length: d.length, from: if d.from_bin { 0.0 } else { s.clips[d.i].from }, lane: d.lane, mute: !d.from_bin && s.clips[d.i].mute,
                     fade_in: if d.from_bin { 0.0f32 } else { s.clips[d.i].fade_in }, fade_out: if d.from_bin { 0.0f32 } else { s.clips[d.i].fade_out },
-                    gain: if d.from_bin { 0.0f32 } else { s.clips[d.i].gain }, solo: !d.from_bin && s.clips[d.i].solo }
+                    gain: if d.from_bin { 0.0f32 } else { s.clips[d.i].gain }, stretch: if d.from_bin { 1.0f32 } else { s.clips[d.i].stretch },
+                    solo: !d.from_bin && s.clips[d.i].solo }
                 clip(s, mut v, g, "held", c, false, false, true)
             }
         }
@@ -750,8 +751,8 @@ priv fn labels(s: Studio, mut v: ui.View<Msg>, g: Grid) {
 @derive(Copy) priv struct Deck { tight: bool, xport: f32, input: f32, mode: f32, view: f32, clip: f32 }
 priv fn deck_of(vw: f32) -> Deck {
     let room = vw - SIDE - 18.0 - GUTTER
-    let d = if room < 930.0 { Deck { tight: true, xport: 0.0, input: 126.0, mode: 110.0, view: 98.0, clip: 148.0 } }
-        else { Deck { tight: false, xport: 0.0, input: 176.0, mode: 140.0, view: 148.0, clip: 186.0 } }
+    let d = if room < 930.0 { Deck { tight: true, xport: 0.0, input: 126.0, mode: 110.0, view: 98.0, clip: 190.0 } }
+        else { Deck { tight: false, xport: 0.0, input: 176.0, mode: 140.0, view: 148.0, clip: 238.0 } }
     Deck { xport: std.num.max(room - d.input - d.mode - d.view - d.clip - 32.0, 200.0f32), ..d }
 }
 
@@ -851,14 +852,16 @@ priv fn clip_deck(s: Studio, mut v: ui.View<Msg>, d: Deck) {
             if s.sel is .Some(i) && i < s.clips.len() {
                 let c = s.clips[i]
                 tag(mut v, "take", take(s, c.sample), ink_of(s, c.sample))
+                if c.stretch != 1.0 { text(mut v, "rate", factor_text(c.stretch.to_f64()), PINK) }
                 if !d.tight { text(mut v, "at", clock(if s.drag is .Some(g) && g.moved { g.at } else { c.start }), PAPER) }
             } else { text(mut v, "none", "NONE", FAINT) }
         }
-        let thirdpiece = (w - 8.0) / 3.0
+        let piece = (w - 12.0) / 4.0
         v.row("cut", ui.Box { gap: 4.0 }) { mut v =>
-            bracket(mut v, "split", thirdpiece, if d.tight { "SPLIT" } else { "SPLIT S" }, .Split, !s.recording && can_split(s))
-            bracket(mut v, "crop", thirdpiece, if d.tight { "CROP" } else { "CROP C" }, .Crop, !s.recording && cropped(s) is .Some(_))
-            bracket(mut v, "chop", thirdpiece, if d.tight { "CHOP" } else { "CHOP H" }, .ChopMenu, any)
+            bracket(mut v, "split", piece, if d.tight { "SPLIT" } else { "SPLIT S" }, .Split, !s.recording && can_split(s))
+            bracket(mut v, "crop", piece, if d.tight { "CROP" } else { "CROP C" }, .Crop, !s.recording && cropped(s) is .Some(_))
+            bracket(mut v, "chop", piece, if d.tight { "CHOP" } else { "CHOP H" }, .ChopMenu, any)
+            bracket(mut v, "stretch", piece, if d.tight { "FIT" } else { "STRETCH" }, .StretchMenu, any)
         }
         let third = (w - 16.0) / 3.0
         v.row("act", ui.Box { gap: 4.0 }) { mut v =>
@@ -945,6 +948,21 @@ priv fn chop_menu(s: Studio, mut v: ui.View<Msg>) {
         Choice { icon: "", color: PAPER, label: "BY 16TH", on: false, msg: .Chop(1) }
     ]
     menu(mut v, v.width() - GUTTER - CHOP_W, HEAD + 44.0, CHOP_W, "AUTO-CHOP", .ChopMenu, choices)
+}
+
+priv const STRETCH_W: f32 = 236.0
+priv fn stretch_menu(s: Studio, mut v: ui.View<Msg>) {
+    let choices: Vec<Choice> = []
+    if s.loop_b > s.loop_a {
+        choices.push(Choice { icon: "", color: BLUE, label: "FIT TO LOOP  ${clock(s.loop_b - s.loop_a)}", on: false, msg: .FitLoop })
+    }
+    for n in [1u64, 2, 4, 8, 16] {
+        let label = if n == 1 { "FIT 1 BAR" } else { "FIT $n BARS" }
+        choices.push(Choice { icon: "", color: PAPER, label, on: false, msg: .FitBars(n) })
+    }
+    choices.push(Choice { icon: "", color: DIM, label: "RESET TO ORIGINAL", on: false, msg: .ResetStretch })
+    let title = if s.sel is .Some(i) && i < s.clips.len() { "STRETCH ${factor_text(s.clips[i].stretch.to_f64())}" } else { "STRETCH" }
+    menu(mut v, v.width() - GUTTER - STRETCH_W, HEAD + 44.0, STRETCH_W, title, .StretchMenu, choices)
 }
 
 priv fn status_menu(s: Studio, mut v: ui.View<Msg>) {
@@ -1049,6 +1067,7 @@ priv fn notice(s: Studio) -> str {
         13 => "Koala stopped working. Click KOALA to reopen it with the last saved song."
         14 => "This day's Koala song cannot be read. Changes in Koala will not be saved."
         16 => "The sample is gone from this day, but its WAV could not be moved to the Trash. Click FILES to find it."
+        17 => "Could not stretch this sample."
         15 => "Agents cannot connect. Something else, perhaps another jamjamjam, is using the port."
         _ => if s.recording { if s.loop_on { "Recording straight through, without looping. Press R to finish." } else { "Recording. Press R to finish and return to the start of this take." } }
             else if s.exporting == 1 { "Choose where to save January ${s.day}." }
@@ -1086,6 +1105,7 @@ priv fn footer(s: Studio, mut v: ui.View<Msg>) {
             hint(mut v, "⇧L", "LOOP CLIP", GREEN)
             hint(mut v, "⌘D", "COPY", PINK)
             hint(mut v, "H", "CHOP", PINK)
+            hint(mut v, "T", "STRETCH", GREEN)
             hint(mut v, "CORNER", "FADE", DIM)
             hint(mut v, "M", "MUTE", BLUE)
             hint(mut v, "DEL", "REMOVE", RED)
@@ -1130,6 +1150,9 @@ priv fn keys(s: Studio, mut v: ui.View<Msg>, g: Grid) {
     v.key(.Char { ch: 115 }, ui.Mods {}, .Split)
     v.key(.Char { ch: 99 }, ui.Mods {}, .Crop)
     v.key(.Char { ch: 104 }, ui.Mods {}, .Chop(0))
+    v.key(.Char { ch: 116 }, ui.Mods {}, .StretchMenu)
+    v.key(.Char { ch: 91 }, ui.Mods {}, .ScaleStretch(0.98))
+    v.key(.Char { ch: 93 }, ui.Mods {}, .ScaleStretch(1.02))
     v.key(.Backspace, ui.Mods {}, .Delete)
     v.key(.Delete, ui.Mods {}, .Delete)
     v.key(.Escape, ui.Mods {}, .Cancel)
@@ -1161,6 +1184,7 @@ priv fn draw(s: Studio, mut v: ui.View<Msg>) {
         if s.choosing { status_menu(s, mut v) }
         if s.agent_menu { agent_menu(s, mut v) }
         if s.chopping { chop_menu(s, mut v) }
+        if s.stretching { stretch_menu(s, mut v) }
         if s.removing is .Some(i) && i < s.samples.len() { remove_dialog(s, mut v, i) }
         // A sample on its way from the bin follows the pointer until it is over the timeline.
         if s.drag is .Some(d) && d.from_bin && d.moved && !d.over {

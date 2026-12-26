@@ -17,6 +17,7 @@ priv extern service Audio {
     fn clip_fade(i: u64, fade_in: f64, fade_out: f64) -> u64 = "jam_clip_fade"
     fn layer_gain(lane: u64, db: f64) -> u64 = "jam_layer_gain"
     fn layer_solo(lane: u64, on: u64) -> u64 = "jam_layer_solo"
+    fn clip_stretch(i: u64, stretch: f64, length: f64, start: f64) -> u64 = "jam_clip_stretch"
     fn chop(i: u64, div: u64) -> u64 = "jam_chop"
     fn start(at: f64, record: u64) -> u64 = "jam_start"
     fn stop() -> u64 = "jam_stop"
@@ -74,6 +75,8 @@ priv extern service Audio {
     fade_out: f32 = 0.0
     /// The layer's volume in decibels, carried by its clips.
     gain: f32 = 0.0
+    /// Time stretch: 1 is original, smaller shrinks and larger stretches.
+    stretch: f32 = 1.0
     /// Whether this layer is soloed.
     solo: bool = false
 }
@@ -206,6 +209,8 @@ priv struct Studio {
     fading: Option<FadeDrag> = .None
     /// Whether the auto-chop menu is open.
     chopping: bool = false
+    /// Whether the stretch menu is open.
+    stretching: bool = false
     scrub: bool = false
     resume: bool = false
     snap: bool = true
@@ -270,6 +275,11 @@ priv struct Studio {
     Solo(u64)
     ChopMenu
     Chop(u64)
+    StretchMenu
+    FitLoop
+    FitBars(u64)
+    ResetStretch
+    ScaleStretch(f64)
     Split
     Crop
     Cancel
@@ -453,6 +463,20 @@ priv fn fade_move(mut s: Studio, p: Spot) {
     }
 }
 
+/// Stretch clip i to a new factor and timeline length, anchored at `start`.
+priv fn stretch_clip(mut s: Studio, i: u64, stretch: f64, start: f64) needs { Audio } {
+    if i >= s.clips.len() { return }
+    let c = s.clips[i]
+    let source = stretch_source(c)
+    if source <= 0.0 { return }
+    let st = std.num.clamp(stretch, MIN_STRETCH, MAX_STRETCH)
+    let len = source * st
+    let id = Audio.info(i, 8).to_u64()
+    s.error = Audio.clip_stretch(i, st, len, start)
+    keep_up(mut s, .Some(id))
+    check_edit(mut s)
+}
+
 priv fn trim_grab(mut s: Studio, i: u64, end: bool, p: Spot) {
     let c = s.clips[i]
     let edge = if end { c.start + c.length } else { c.start }
@@ -464,15 +488,18 @@ priv fn trim_move(mut s: Studio, p: Spot) {
     let .Some(d) = s.trim else { return }
     if !d.moved && gap(p.x.to_f64(), d.x.to_f64()) <= 3.0 { return }
     let c = s.clips[d.i]
+    let st = c.stretch.to_f64()
     let raw = std.num.max(p.t - d.grab, 0.0f64)
     let t = if s.snap && !p.free { snapped(s, raw, 0.0, .Some(d.i)) } else { raw }
     if d.end {
-        let length = std.num.clamp(t - c.start, MIN_CLIP, s.samples[c.sample].length - c.from)
+        let most = s.samples[c.sample].length - c.from
+        let length = std.num.clamp(t - c.start, MIN_CLIP, std.num.max(most * st, MIN_CLIP))
         s.trim = .Some(Trim { moved: true, length, ..d })
     } else {
-        let first = std.num.max(c.start - c.from, 0.0f64)
+        let first = std.num.max(c.start - c.from * st, 0.0f64)
         let start = std.num.clamp(t, first, c.start + c.length - MIN_CLIP)
-        s.trim = .Some(Trim { moved: true, start, from: std.num.max(c.from + start - c.start, 0.0f64), length: c.start + c.length - start, ..d })
+        let from = std.num.max(c.from + (start - c.start) / st, 0.0f64)
+        s.trim = .Some(Trim { moved: true, start, from, length: c.start + c.length - start, ..d })
     }
     if p.over && p.pan != 0.0 { s.left = std.num.max(s.left + p.pan * s.span * 0.015, 0.0f64) }
 }
@@ -492,7 +519,7 @@ priv fn cropped(s: Studio) -> Option<Clip> {
     let a = std.num.max(c.start, s.loop_a)
     let b = std.num.min(c.start + c.length, s.loop_b)
     if b - a < MIN_CLIP || (a == c.start && b == c.start + c.length) { return .None }
-    .Some(Clip { start: a, from: c.from + a - c.start, length: b - a, ..c })
+    .Some(Clip { start: a, from: c.from + (a - c.start) / c.stretch.to_f64(), length: b - a, ..c })
 }
 
 priv fn loop_grab(mut s: Studio, grip: Grip, p: Spot) {
@@ -591,7 +618,7 @@ priv fn refresh(mut s: Studio) needs { Audio } {
             sample: Audio.info(i, 1).to_u64(), start: Audio.info(i, 0), length: Audio.info(i, 3), from: Audio.info(i, 6)
             lane: Audio.info(i, 5).to_u64(), mute: Audio.info(i, 2) > 0.0
             fade_in: Audio.info(i, 10).to_f32(), fade_out: Audio.info(i, 11).to_f32()
-            gain: Audio.info(i, 12).to_f32(), solo: Audio.info(i, 13) > 0.0
+            gain: Audio.info(i, 12).to_f32(), stretch: Audio.info(i, 14).to_f32(), solo: Audio.info(i, 13) > 0.0
         }
         s.end = std.num.max(s.end, c.start + c.length)
         s.lanes = std.num.max(s.lanes, c.lane + 1)
@@ -622,6 +649,14 @@ priv fn round_hundredths(x: f64) -> f64 { (x * 100.0 + 0.5).to_u64().to_f64() / 
 priv fn secs(x: f64) -> str {
     let n = (x * 100.0 + 0.5).to_u64()
     "${n / 100}.${two(n % 100)}"
+}
+priv const MIN_STRETCH: f64 = 0.0625
+priv const MAX_STRETCH: f64 = 16.0
+/// Seconds of the recording a clip covers, whatever its stretch.
+priv fn stretch_source(c: Clip) -> f64 { c.length / c.stretch.to_f64() }
+priv fn factor_text(x: f64) -> str {
+    let n = (x * 100.0 + 0.5).to_u64()
+    "${n / 100}.${two(n % 100)}x"
 }
 
 /// Room for text from audio.m.
@@ -714,7 +749,7 @@ priv fn start(mut s: Studio, record: bool, mut cmds: ui.Cmds<Msg>) needs { Audio
     if s.error == 8 { list_inputs(mut s) }
     // Koala was closed, and is opening now.
     if s.error == 10 { watch_koala(mut s, mut cmds) }
-    if record { s.menu = false; s.choosing = false; s.chopping = false; loop_cancel(mut s); s.drag = .None; s.trim = .None; s.fading = .None; s.scrub = false; s.sel = .None }
+    if record { s.menu = false; s.choosing = false; s.chopping = false; s.stretching = false; loop_cancel(mut s); s.drag = .None; s.trim = .None; s.fading = .None; s.scrub = false; s.sel = .None }
     if s.playing || s.pending { cmds.after(std.time.millis(33), .Tick(s.epoch)) }
 }
 
@@ -1005,7 +1040,7 @@ priv fn on(mut s: Studio, msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Audio } {
             s.drag = .Some(Drag { from_bin: true, i: sample, length: s.samples[sample].length, x, y })
         }
         .Drag(p) => carry(mut s, p)
-        .Cancel => { if s.removing is .Some(_) { s.removing = .None; return }; s.menu = false; s.agent_menu = false; s.chopping = false; loop_cancel(mut s); s.drag = .None; s.trim = .None; s.fading = .None; s.sel = .None; if s.scrub { s.scrub = false; s.resume = false } }
+        .Cancel => { if s.removing is .Some(_) { s.removing = .None; return }; s.menu = false; s.agent_menu = false; s.chopping = false; s.stretching = false; loop_cancel(mut s); s.drag = .None; s.trim = .None; s.fading = .None; s.sel = .None; if s.scrub { s.scrub = false; s.resume = false } }
         .Drop => {
             let .Some(d) = s.drag else { return }
             s.drag = .None
@@ -1069,6 +1104,49 @@ priv fn on(mut s: Studio, msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Audio } {
             s.error = Audio.chop(i, div)
             keep_up(mut s, .Some(id))
             check_edit(mut s)
+        }
+        .StretchMenu => {
+            if s.recording || s.pending || s.sel is .None { s.stretching = false; return }
+            s.menu = false; s.choosing = false; s.agent_menu = false; s.chopping = false
+            s.stretching = !s.stretching
+        }
+        .FitBars(bars) => {
+            if s.recording || s.pending { return }
+            s.stretching = false
+            let .Some(i) = s.sel else { return }
+            if i >= s.clips.len() { return }
+            let c = s.clips[i]
+            let source = stretch_source(c)
+            if source <= 0.0 { return }
+            let n = std.num.max(bars, 1u64)
+            let target = n.to_f64() * s.beats.to_f64() * 60.0 / s.bpm
+            stretch_clip(mut s, i, target / source, c.start)
+        }
+        .FitLoop => {
+            if s.recording || s.pending { return }
+            s.stretching = false
+            let .Some(i) = s.sel else { return }
+            if i >= s.clips.len() || s.loop_b <= s.loop_a { return }
+            let c = s.clips[i]
+            let source = stretch_source(c)
+            if source <= 0.0 { return }
+            stretch_clip(mut s, i, (s.loop_b - s.loop_a) / source, s.loop_a)
+        }
+        .ResetStretch => {
+            if s.recording || s.pending { return }
+            s.stretching = false
+            let .Some(i) = s.sel else { return }
+            if i >= s.clips.len() { return }
+            let c = s.clips[i]
+            stretch_clip(mut s, i, 1.0, c.start)
+        }
+        .ScaleStretch(f) => {
+            if s.recording || s.pending { return }
+            s.stretching = false
+            let .Some(i) = s.sel else { return }
+            if i >= s.clips.len() { return }
+            let c = s.clips[i]
+            stretch_clip(mut s, i, c.stretch.to_f64() * f, c.start)
         }
         .Split => {
             if s.recording || s.pending || !can_split(s) { return }

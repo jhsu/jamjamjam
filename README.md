@@ -84,6 +84,7 @@ To play it from a phone, turn on **Koala Connect** under Settings, General in Ko
 - **C** crops the selected clip to the loop region, whether or not looping is on.
 - **Fades:** drag the top-left or top-right corner of a selected clip to set its fade in or fade out. The fade shows as a line over the waveform; drag it back to the edge to clear it. Every clip edge also gets a few milliseconds of fade automatically, and touching pieces of the same clip stay joined without a dip, so cuts do not click.
 - **Auto-chop:** select a clip and click **CHOP** (or press **H**). **BY HITS** splits it at detected transients; **BY BAR**, **BY BEAT**, **BY 8TH** and **BY 16TH** split it on the tempo grid. Slices stay in place, keep the layer's sound settings and are one **⌘Z** step.
+- **Stretch to tempo:** select a clip and click **STRETCH** (or press **T**). **FIT TO LOOP** stretches the whole clip to the loop region and moves it to the loop start; **FIT 1/2/4/8/16 BARS** stretches it to exactly that many bars at the day's tempo; **RESET TO ORIGINAL** returns it to 1.00x. Press **[** or **]** to shrink or stretch by 2% at a time. Stretch is non-destructive and pitch is preserved; the clip shows its factor in the clip panel when it is not 1.00x.
 - **Day art:** drag an image file (or an image from another app) onto the window. It is saved as `art.<ext>` beside the day's takes and shown in the **DAY ART** panel in the sidebar. Drop another image to replace it.
 - Splitting, cropping, fading and chopping never change the recording. The full take stays in the sidebar.
 - **⌘Z** undoes changes made since you opened the day.
@@ -125,7 +126,7 @@ An agent such as Claude Code can help with the day you have open, through a [Mod
 2. Open the menu again, choose **Copy Claude Code command** and run it in a terminal. For other agents, add `http://127.0.0.1:20270/mcp` as an HTTP (streamable) MCP server.
 3. Ask for something, such as "chop TAKE 02 at its hits and put them on the eighths of bar 1".
 
-Agents can read the day, measure a sample's loudness and hits, import sound files as samples, place, move, crop, split and remove clips, set layer volume and solo, set clip fades, measure the mix's loudness and peaks, master and export a WAV to a path on this Mac, set the tempo, loop and status, and play or stop. Read the day to see each clip's fade in, fade out, layer volume and solo state. They cannot record, delete samples or switch days.
+Agents can read the day, measure a sample's loudness and hits, import sound files as samples, place, move, crop, split and remove clips, stretch clips to bars or the loop region with pitch preserved, set layer volume and solo, set clip fades, measure the mix's loudness and peaks, master and export a WAV to a path on this Mac, set the tempo, loop and status, and play or stop. Read the day to see each clip's fade in, fade out, layer volume and solo state. They cannot record, delete samples or switch days.
 
 - The footer shows what an agent last did. **⌘Z** undoes its clip edits like your own, one step for each request it makes. Tempo, loop, status and imported samples are not part of undo.
 - Agents are turned away while you record, drag something or export, and if you have moved to another day since they last looked. They can undo only their own changes.
