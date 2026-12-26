@@ -179,6 +179,19 @@ priv fn brackets(mut v: ui.View<Msg>, w: f32, h: f32, color: u32) {
         }
     }
 }
+/// A small button that plays a sample by itself, or stops it.
+priv fn listen(s: Studio, mut v: ui.View<Msg>, i: u64) {
+    let on = !s.recording && !s.pending
+    let heard = s.listening is .Some(k) && k == i
+    let st = if on { v.style(ui.Style { hover_bg: .Some(rgb(LINE)) }) } else { ui.StyleId.none() }
+    v.stack("listen", ui.Box { w: .Fixed(24.0), h: .Fixed(22.0), style: st }) { mut v =>
+        if on { v.on_click(.Listen(i)) }
+        brackets(mut v, 24.0, 22.0, if on { PINK } else { LINE })
+        v.row("face", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            art(mut v, "icon", if heard { STOP_ART } else { PLAY_ART }, 1.0, if !on { FAINT } else if heard { RED } else { GREEN })
+        }
+    }
+}
 /// A circuit switch: closed and green when on.
 priv fn switch(mut v: ui.View<Msg>, id: str, label: str, msg: Msg, on: bool, tight: bool) {
     let ink = rgb(if on { GREEN } else { DIM })
@@ -249,6 +262,9 @@ priv fn calendar(s: Studio, mut v: ui.View<Msg>) {
     }
 }
 
+priv fn take(s: Studio, i: u64) -> str { "TAKE ${two(s.samples[i].number)}" }
+priv fn ink_of(s: Studio, i: u64) -> u32 { COLORS[(s.samples[i].number - 1) % 6] }
+
 priv fn sidebar(s: Studio, mut v: ui.View<Msg>, g: Grid) {
     v.col("side", ui.Box { w: .Fixed(SIDE), h: .Fill, pad: ui.Insets { left: 18.0, top: 14.0, right: 18.0, bottom: 14.0 }, gap: 14.0 }) { mut v =>
         // Clear of the window buttons.
@@ -266,7 +282,7 @@ priv fn sidebar(s: Studio, mut v: ui.View<Msg>, g: Grid) {
             v.scroll("samples", ui.Box { h: .Fill, gap: 4.0 }) { mut v =>
                 for i in 0..s.samples.len() {
                     let held = s.drag is .Some(d) && d.from_bin && d.i == i
-                    v.row("sample$i", ui.Box { h: .Fixed(46.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(7.0, 0.0), style: live(mut v, if held { TILE } else { BG }, TILE, LINE) }) { mut v =>
+                    v.row("sample$i", ui.Box { h: .Fixed(46.0), align: .Center, gap: 5.0, pad: ui.Insets.xy(7.0, 0.0), style: live(mut v, if held { TILE } else { BG }, TILE, LINE) }) { mut v =>
                         v.on_drag { ev =>
                             match ev.kind {
                                 .Start => .Some(.Pull { sample: i, x: ev.x, y: ev.y })
@@ -275,12 +291,14 @@ priv fn sidebar(s: Studio, mut v: ui.View<Msg>, g: Grid) {
                                 .Cancel => .Some(.Cancel)
                             }
                         }
-                        wave(mut v, s.samples[i], 0.0, 1.0, 60.0, 28.0, COLORS[i % 6])
+                        listen(s, mut v, i)
+                        wave(mut v, s.samples[i], 0.0, 1.0, 44.0, 28.0, ink_of(s, i))
                         v.col("about", ui.Box { gap: 3.0 }) { mut v =>
-                            text(mut v, "name", "TAKE ${two(i + 1)}", PAPER)
+                            text(mut v, "name", take(s, i), PAPER)
                             text(mut v, "len", clock(s.samples[i].length), DIM)
                         }
-                        bracket(mut v, "add", 28.0, "+", .Add(i), true)
+                        bracket(mut v, "add", 26.0, "+", .Add(i), true)
+                        bracket(mut v, "remove", 26.0, "×", .AskRemove(i), !s.recording && !s.pending)
                     }
                 }
             }
@@ -427,7 +445,7 @@ priv fn clip(s: Studio, mut v: ui.View<Msg>, g: Grid, id: str, c: Clip, selected
     if x1 - x0 < 1.0 { return }
     let w = x1 - x0
     let h = LANE - 10.0
-    let color = if c.mute { FAINT } else { COLORS[c.sample % 6] }
+    let color = if c.mute { FAINT } else { ink_of(s, c.sample) }
     let strong = selected || lifted
     let st = v.style(ui.Style {
         bg: .Some(rgb(if strong { TILE } else { PANEL })), clip_children: true
@@ -437,8 +455,8 @@ priv fn clip(s: Studio, mut v: ui.View<Msg>, g: Grid, id: str, c: Clip, selected
     v.row(id, at(x0, RULER + (c.lane - g.top).to_f32() * LANE + 5.0)) { mut v =>
         v.col("body", ui.Box { w: .Fixed(w), h: .Fixed(h), style: st }) { mut v =>
             v.row("bar", ui.Box { h: .Fixed(15.0), align: .Center, pad: ui.Insets.xy(5.0, 0.0), style: surface(mut v, if strong { PAPER } else { color }) }) { mut v =>
-                if w > 70.0 { text(mut v, "name", if c.mute { "MUTED ${two(c.sample + 1)}" } else { "TAKE ${two(c.sample + 1)}" }, BG) }
-                else if w > 26.0 { text(mut v, "name", two(c.sample + 1), BG) }
+                if w > 70.0 { text(mut v, "name", if c.mute { "MUTED ${two(sample.number)}" } else { take(s, c.sample) }, BG) }
+                else if w > 26.0 { text(mut v, "name", two(sample.number), BG) }
                 if w > 150.0 {
                     v.space()
                     text(mut v, "len", clock(if lifted { c.start } else { c.length }), BG)
@@ -753,7 +771,7 @@ priv fn clip_deck(s: Studio, mut v: ui.View<Msg>, d: Deck) {
         v.row("which", ui.Box { h: .Fixed(15.0), align: .Center, gap: 6.0 }) { mut v =>
             if s.sel is .Some(i) && i < s.clips.len() {
                 let c = s.clips[i]
-                tag(mut v, "take", "TAKE ${two(c.sample + 1)}", COLORS[c.sample % 6])
+                tag(mut v, "take", take(s, c.sample), ink_of(s, c.sample))
                 if !d.tight { text(mut v, "at", clock(if s.drag is .Some(g) && g.moved { g.at } else { c.start }), PAPER) }
             } else { text(mut v, "none", "NONE", FAINT) }
         }
@@ -847,6 +865,37 @@ priv fn status_menu(s: Studio, mut v: ui.View<Msg>) {
     menu(mut v, v.width() - GUTTER - w, 44.0, w, "STATUS / JANUARY ${s.day}", .Statuses, choices)
 }
 
+/// What goes with a sample when it is deleted.
+priv fn loss(s: Studio, i: u64) -> str {
+    let n = uses(s, i)
+    if n == 0 { "NO CLIPS USE IT." }
+    else if n == 1 { "ITS CLIP ON THE TIMELINE GOES TOO." }
+    else { "ITS $n CLIPS ON THE TIMELINE GO TOO." }
+}
+/// Ask before deleting a sample. A click anywhere outside keeps it.
+priv fn remove_dialog(s: Studio, mut v: ui.View<Msg>, i: u64) {
+    let w = 400.0f32
+    v.stack("ask", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, bg: .Some(ui.Color.from_rgb(BG, 0.75)) }) }) { mut v =>
+        v.key(.Enter, ui.Mods {}, .Remove)
+        v.key(.Escape, ui.Mods {}, .Cancel)
+        v.rect("outside", ui.Box { h: .Fill })
+        v.on_click(.Cancel)
+        v.row("place", at((v.width() - w) / 2.0, v.height() / 2.0 - 90.0)) { mut v =>
+            panel(mut v, "box", "DELETE SAMPLE", w, .Hug, 14.0) { mut v =>
+                big(mut v, "title", "DELETE ${take(s, i)}?", PAPER)
+                text(mut v, "clips", loss(s, i), if uses(s, i) > 0 { RED } else { DIM })
+                text(mut v, "file", "ITS WAV FILE MOVES TO THE TRASH.", DIM)
+                text(mut v, "undo", "UNDO CANNOT BRING IT BACK.", DIM)
+                v.row("answer", ui.Box { gap: 8.0, pad: ui.Insets { top: 6.0 } }) { mut v =>
+                    let half = (w - 38.0) / 2.0
+                    pad(mut v, "keep", half, .Cancel, "", "CANCEL", "ESC", BLUE, false)
+                    pad(mut v, "delete", half, .Remove, "", "DELETE", "ENTER", RED, false)
+                }
+            }
+        }
+    }
+}
+
 // --- Heading and footer ---
 
 /// A button with a light on it.
@@ -906,6 +955,7 @@ priv fn notice(s: Studio) -> str {
         12 => "Koala could not be opened."
         13 => "Koala stopped working. Click KOALA to reopen it with the last saved song."
         14 => "This day's Koala song cannot be read. Changes in Koala will not be saved."
+        16 => "The sample is gone from this day, but its WAV could not be moved to the Trash. Click FILES to find it."
         15 => "Agents cannot connect. Something else, perhaps another jamjamjam, is using the port."
         _ => if s.recording { if s.loop_on { "Recording straight through, without looping. Press R to finish." } else { "Recording. Press R to finish and return to the start of this take." } }
             else if s.exporting == 1 { "Choose where to save January ${s.day}." }
@@ -956,6 +1006,8 @@ priv fn footer(s: Studio, mut v: ui.View<Msg>) {
 }
 
 priv fn keys(s: Studio, mut v: ui.View<Msg>, g: Grid) {
+    // The question has keys of its own.
+    if s.removing is .Some(_) { return }
     if s.typing is .Some(_) {
         for ch in 48..58u32 { v.key(.Char { ch }, ui.Mods {}, .Type(ch.to_u64())) }
         v.key(.Char { ch: 46 }, ui.Mods {}, .Type(46))
@@ -1011,9 +1063,10 @@ priv fn draw(s: Studio, mut v: ui.View<Msg>) {
         if s.menu { input_menu(s, mut v) }
         if s.choosing { status_menu(s, mut v) }
         if s.agent_menu { agent_menu(s, mut v) }
+        if s.removing is .Some(i) && i < s.samples.len() { remove_dialog(s, mut v, i) }
         // A sample on its way from the bin follows the pointer until it is over the timeline.
         if s.drag is .Some(d) && d.from_bin && d.moved && !d.over {
-            v.row("ghost", at(d.x + g.x + 10.0, d.y + g.y + 6.0)) { mut v => tag(mut v, "chip", "TAKE ${two(d.i + 1)}", COLORS[d.i % 6]) }
+            v.row("ghost", at(d.x + g.x + 10.0, d.y + g.y + 6.0)) { mut v => tag(mut v, "chip", take(s, d.i), ink_of(s, d.i)) }
         }
     }
 }

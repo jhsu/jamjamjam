@@ -1,10 +1,10 @@
 # ![jamjamjam — January 2027 audio journal](assets/readme/hero.png)
 
-Record a take, layer it with others and save a session for each day of January 2027. jamjamjam runs on Apple Silicon Macs with macOS 15 or later.
+Record a take, layer it with others and save a session for each day of January 2027. [Download the latest release](https://github.com/jhsu/jamjamjam/releases/latest) for Apple Silicon and Intel Macs running macOS 15 or later.
 
 ![January 12 session with five takes arranged across five layers, the calendar and playback controls](assets/readme/studio.png)
 
-Blood 0.0.19 draws the interface and manages the transport. An Objective-C bridge (`audio.m`) uses AVFoundation for microphone capture and playback, and `server.m` answers agents.
+Blood draws the interface and manages the transport. An Objective-C bridge (`audio.m`) uses AVFoundation for microphone capture and playback, and `server.m` answers agents.
 
 The interface follows the look of [TOTEMui](https://totem.iltim.as), redrawn in Blood. Its font, Departure Mono by Helena Zhang, is bundled from `fonts/` with its licence.
 
@@ -12,7 +12,7 @@ The controls sit in a deck above the timeline: **XPORT** plays and records, **IN
 
 ## Build and launch
 
-Install Blood and Xcode Command Line Tools, then run:
+Install Blood (tested with 0.0.23) and Xcode Command Line Tools, then run:
 
 ```sh
 ./build.sh
@@ -22,6 +22,19 @@ open jamjamjam.app
 The app icon is drawn by `assets/make-icon.py`, which needs `rsvg-convert`. Run it again only to change the icon.
 
 Launch the bundle so macOS sees the microphone permission description. Allow microphone access on your first recording. Headphones help keep earlier takes out of the mic.
+
+### Publish a release
+
+On a Mac with the standard Blood toolchain and GitHub CLI (`gh auth login`), choose a new version, for example:
+
+```sh
+./release.sh 0.1.1            # Build and verify locally from HEAD
+./release.sh 0.1.1 --publish  # Build, verify, tag and publish on GitHub
+```
+
+Either command runs the tests and produces a universal ZIP and SHA-256 checksum in `dist/v0.1.1/`. The version is stamped into the packaged app. The local development app stays untouched.
+
+Publishing requires a clean checkout at the latest commit on GitHub’s `main` branch and a version newer than the existing release tags. Commit and push changes first. GitHub generates the release notes. Builds are ad hoc signed and unnotarized.
 
 ## Record a day
 
@@ -62,6 +75,8 @@ To play it from a phone, turn on **Koala Connect** under Settings, General in Ko
 
 - Drag a clip sideways to change when it plays, or up and down to change its layer. A layer can hold several clips. Drop on **New layer** to add one.
 - Drag a sample from the sidebar onto the timeline, or use **+** to place it at the playhead on a new layer.
+- Click the play button on a sample to hear it by itself, and again to stop. The timeline pauses while you listen, and playing or recording stops the sample.
+- Click **×** on a sample to delete it. You are asked first, because its clips go with it and **⌘Z** cannot bring them back. Its WAV moves to the Trash. The other takes keep their names.
 - Clips snap to the beat grid, the playhead and each other's edges. The playhead snaps too, which makes it easy to split on a beat. Hold **⌘** while dragging to place freely, or turn off **Snap**.
 - With a clip selected: **←** / **→** nudge, **⌘D** duplicates, **Delete** removes it (the sample stays in the sidebar), **M** mutes its layer.
 - **S** splits the selected clip at the playhead. With nothing selected it splits every clip under the playhead. Click the timeline to place the playhead, then the clip to select it.

@@ -8,4 +8,5 @@
 *.obj
 /jam
 /jamjamjam.app/
+/dist/
 .DS_Store

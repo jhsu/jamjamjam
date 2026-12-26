@@ -61,12 +61,16 @@ static NSDictionary *with(NSDictionary *t, NSDictionary *changes) {
     return copy;
 }
 // Close the gaps left when a lane loses its last clip.
-static void compact(void) {
+static void closeGaps(NSMutableArray *clips) {
     NSMutableIndexSet *used = [NSMutableIndexSet new];
-    for (NSDictionary *t in tracks) [used addIndex:laneOf(t)];
-    for (NSUInteger i=0; i<tracks.count; i++)
-        tracks[i] = with(tracks[i], @{@"lane":@([used countOfIndexesInRange:NSMakeRange(0, laneOf(tracks[i]))])});
+    for (NSDictionary *t in clips) [used addIndex:laneOf(t)];
+    for (NSUInteger i=0; i<clips.count; i++)
+        clips[i] = with(clips[i], @{@"lane":@([used countOfIndexesInRange:NSMakeRange(0, laneOf(clips[i]))])});
 }
+static void compact(void) { closeGaps(tracks); }
+// Takes keep their numbers when others are removed. The list is in order of number.
+static NSUInteger takeNumber(NSUInteger i) { return [samples[i][@"number"] unsignedIntegerValue]; }
+static NSNumber *nextTake(void) { return @([samples.lastObject[@"number"] unsignedIntegerValue] + 1); }
 // A lane is muted when every clip in it is. An empty lane reports `fallback`.
 static BOOL laneMuted(NSUInteger lane, NSUInteger except, BOOL fallback) {
     BOOL any = NO;
@@ -119,6 +123,9 @@ uint64_t jam_open(uint64_t day) {
     if (!data && [NSFileManager.defaultManager fileExistsAtPath:url.path]) return 1;
     tracks = [data[@"tracks"] mutableCopy] ?: [NSMutableArray new];
     samples = [data[@"samples"] mutableCopy] ?: [NSMutableArray new];
+    // Sessions saved before samples could be removed numbered them by their place.
+    for (NSUInteger i=0; i<samples.count; i++)
+        if (!samples[i][@"number"]) samples[i] = with(samples[i], @{@"number":@(i ? takeNumber(i - 1) + 1 : 1)});
     history = [NSMutableArray new];
     chosenStatus[day] = statusIn(data);
     bpm = data[@"bpm"] ? MIN(300, MAX(20, [data[@"bpm"] doubleValue])) : 120;
@@ -183,6 +190,7 @@ void jam_reveal(void) { [NSWorkspace.sharedWorkspace openURL:folder]; }
 uint64_t jam_count(uint64_t bin) { return bin == 0 ? tracks.count : bin == 1 ? samples.count : history.count; }
 double jam_info(uint64_t i, uint64_t field) {
     if (field == 4) return [samples[i][@"duration"] doubleValue];
+    if (field == 9) return takeNumber(i);
     NSDictionary *t = tracks[i];
     if (field == 0) return [t[@"start"] doubleValue];
     if (field == 1) return [t[@"sample"] doubleValue];
@@ -391,6 +399,50 @@ uint64_t jam_edit(uint64_t op, uint64_t i, double at, uint64_t lane, double offs
     }
     compact();
     return saveEdit();
+}
+
+// The clips without those of sample i, counting later samples one place sooner.
+static NSMutableArray *without(NSArray *clips, NSUInteger i) {
+    NSMutableArray *left = [NSMutableArray new];
+    for (NSDictionary *t in clips) {
+        NSUInteger k = [t[@"sample"] unsignedIntegerValue];
+        if (k != i) [left addObject:k > i ? with(t, @{@"sample":@(k - 1)}) : t];
+    }
+    closeGaps(left);
+    return left;
+}
+// Remove sample i and its clips, from the history too, and put its WAV in the Trash.
+// 16 means it is gone from the day but its WAV could not be moved.
+uint64_t jam_remove_sample(uint64_t i) {
+    if (!opened || i >= samples.count) return 0;
+    NSMutableArray *hadSamples = samples, *hadTracks = tracks;
+    NSURL *wav = file(samples[i][@"id"]);
+    samples = [samples mutableCopy];
+    [samples removeObjectAtIndex:i];
+    tracks = without(tracks, i);
+    if (!save()) {
+        samples = hadSamples;
+        tracks = hadTracks;
+        return 1;
+    }
+    // Leave out steps that now change nothing, going back from the latest.
+    NSMutableArray *steps = [NSMutableArray new];
+    NSMutableArray<NSNumber *> *byAgent = [NSMutableArray new];
+    NSArray *after = tracks;
+    for (NSUInteger k=history.count; k-- > 0;) {
+        NSArray *step = without(history[k], i);
+        if ([step isEqual:after]) continue;
+        [steps insertObject:step atIndex:0];
+        [byAgent insertObject:@([agentSteps containsIndex:k]) atIndex:0];
+        after = step;
+    }
+    history = steps;
+    agentSteps = [NSMutableIndexSet new];
+    for (NSUInteger k=0; k<steps.count; k++) if (byAgent[k].boolValue) [agentSteps addIndex:k];
+    BOOL ok = updateVoices();
+    NSFileManager *files = NSFileManager.defaultManager;
+    if ([files fileExistsAtPath:wav.path] && ![files trashItemAtURL:wav resultingItemURL:nil error:nil]) return 16;
+    return ok ? 0 : 5;
 }
 
 // --- Inputs ---
@@ -832,6 +884,19 @@ static void updateLoop(void) {
     });
 }
 
+// Hear a sample by itself, apart from the timeline.
+static AVAudioPlayer *listener;
+void jam_hush(void) {
+    [listener stop];
+    listener = nil;
+}
+uint64_t jam_listen(uint64_t i) {
+    jam_hush();
+    listener = [[AVAudioPlayer alloc] initWithContentsOfURL:file(samples[i][@"id"]) error:nil];
+    return [listener play] ? 0 : 5;
+}
+uint64_t jam_listening(void) { return listener.playing; }
+
 double jam_loop_info(uint64_t field) { return field == 0 ? loopA : field == 1 ? loopB : loopOn; }
 uint64_t jam_loop(double a, double b, uint64_t on) {
     loopA = MAX(0, a);
@@ -861,7 +926,7 @@ uint64_t jam_stop(void) {
         if (!written) [NSFileManager.defaultManager removeItemAtURL:file(@(take)) error:nil];
         return 4;
     }
-    [samples addObject:sample];
+    [samples addObject:with(sample, @{@"number":nextTake()})];
     NSUInteger lane = 0;
     for (NSDictionary *t in tracks) lane = MAX(lane, laneOf(t)+1);
     uint64_t result = jam_edit(0, samples.count-1, origin, lane, 0, 0);
@@ -1066,14 +1131,14 @@ static NSString *barAt(double t) {
 static NSDictionary *moment(double t) { return @{@"seconds":@(tidy(t)), @"bar":barAt(t)}; }
 static NSDictionary *clipFacts(NSDictionary *t) {
     double from = offsetOf(t);
-    return @{@"clip":t[@"id"], @"sample":@([t[@"sample"] unsignedIntegerValue] + 1), @"layer":@(laneOf(t) + 1),
+    return @{@"clip":t[@"id"], @"sample":@(takeNumber([t[@"sample"] unsignedIntegerValue])), @"layer":@(laneOf(t) + 1),
         @"start":moment([t[@"start"] doubleValue]), @"length":@(tidy(lengthOf(t))), @"from":@(tidy(from)), @"to":@(tidy(from + lengthOf(t)))};
 }
 static NSString *say(NSDictionary *facts) {
     NSData *data = [NSJSONSerialization dataWithJSONObject:facts options:NSJSONWritingSortedKeys|NSJSONWritingWithoutEscapingSlashes error:nil];
     return [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
 }
-static NSString *takeName(NSUInteger i) { return [NSString stringWithFormat:@"TAKE %02lu", i + 1]; }
+static NSString *takeName(NSUInteger i) { return [NSString stringWithFormat:@"TAKE %02lu", takeNumber(i)]; }
 static NSUInteger laneCount(void) {
     NSUInteger n = 0;
     for (NSDictionary *t in tracks) n = MAX(n, laneOf(t) + 1);
@@ -1094,7 +1159,7 @@ static NSDictionary *dayFacts(uint64_t status, uint64_t sel, double head, BOOL r
     for (NSUInteger i=0; i<samples.count; i++) {
         NSUInteger used = 0;
         for (NSDictionary *t in tracks) used += [t[@"sample"] unsignedIntegerValue] == i;
-        [bin addObject:@{@"sample":@(i + 1), @"name":takeName(i), @"length":@(tidy([samples[i][@"duration"] doubleValue])), @"clips":@(used)}];
+        [bin addObject:@{@"sample":@(takeNumber(i)), @"name":takeName(i), @"length":@(tidy([samples[i][@"duration"] doubleValue])), @"clips":@(used)}];
     }
     return @{@"day":@(openDay), @"date":[NSString stringWithFormat:@"2027-01-%02llu", openDay],
         @"status":@{@"now":status < statuses().count ? statuses()[status] : @"", @"chosen_by":chosenStatus[openDay] ? @"user or agent" : @"date"},
@@ -1147,8 +1212,9 @@ static NSString *clipIn(id value, NSUInteger *i) {
 }
 static NSString *sampleIn(id value, NSUInteger *i) {
     double n = 0;
-    if (number(value, &n) || n < 1 || n > samples.count || n != floor(n)) return [NSString stringWithFormat:@"There is no sample %@. This day has %lu.", value, samples.count];
-    *i = n - 1;
+    *i = samples.count;
+    if (!number(value, &n)) for (*i=0; *i<samples.count && takeNumber(*i) != n;) ++*i;
+    if (*i == samples.count) return [NSString stringWithFormat:@"There is no sample %@. Read the day again; it may have been removed.", value];
     if ([NSFileManager.defaultManager isReadableFileAtPath:file(samples[*i][@"id"]).path]) return nil;
     return [NSString stringWithFormat:@"The WAV file of %@ is missing from the day's folder.", takeName(*i)];
 }
@@ -1372,7 +1438,7 @@ static uint64_t begin(uint64_t busy, uint64_t status, uint64_t sel, double head,
         uint64_t number = NSDate.date.timeIntervalSince1970*1000;
         while ([NSFileManager.defaultManager fileExistsAtPath:file(@(number)).path]) number++;
         if (![NSFileManager.defaultManager moveItemAtURL:call->url toURL:file(@(number)) error:nil]) { *wrong = @"The sample could not be saved."; return 0; }
-        [samples addObject:with(call->sample, @{@"id":@(number)})];
+        [samples addObject:with(call->sample, @{@"id":@(number), @"number":nextTake()})];
         if (!save()) {
             [samples removeLastObject];
             [NSFileManager.defaultManager removeItemAtURL:file(@(number)) error:nil];
@@ -1633,7 +1699,7 @@ NSArray *jam_tools(void) {
             tool(@"get_day", @"Read the open day", @"Read the day the user has open: tempo, layers and their clips, samples, loop, playhead and the clip the user has selected. Start here.", @{}, @[], YES, NO),
             tool(@"inspect_sample", @"Listen to a sample", @"Measure a sample: loudness, where its sound starts and ends, and the time of each hit or note in seconds from its start (at most 10 ms early, never late). Use it to trim silence, or to chop a take and put its hits on the beat.",
                 @{@"sample":whole(@"The sample's number.")}, @[@"sample"], YES, NO),
-            tool(@"import_sample", @"Import a sound file", @"Copy a sound file on this Mac into the day's samples, as mono. It is not placed on the timeline. Samples cannot be deleted in the app, so import only what is wanted.",
+            tool(@"import_sample", @"Import a sound file", @"Copy a sound file on this Mac into the day's samples, as mono. It is not placed on the timeline. Only the user can delete samples, so import only what is wanted.",
                 @{@"path":@{@"type":@"string", @"description":@"Full path of a WAV, AIFF, MP3, M4A or other sound file."}}, @[@"path"], NO, NO),
             tool(@"place_clips", @"Place clips", @"Put samples, or parts of them, on the timeline. One call can lay out a whole pattern and is one undo step. To copy a clip, use its sample, from and to.",
                 @{@"clips":list(object(@{@"sample":whole(@"The sample's number."), @"at":list(spot, @"Every place to put it, each in seconds or bar:beat."),

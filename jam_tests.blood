@@ -21,7 +21,7 @@ priv fn sample_day() -> Studio {
     for n in [6.0f64, 3.0] {
         let peaks: Vec<f32> = []
         for _ in 0..512u64 { peaks.push(0.5) }
-        samples.push(Sample { length: n, peaks: move peaks })
+        samples.push(Sample { number: samples.len() + 1, length: n, peaks: move peaks })
     }
     Studio { lanes: 2, end: 15.0, clips: move clips, samples: move samples }
 }
@@ -294,4 +294,20 @@ test "what an agent did shows in the footer unless something is wrong" {
     assert notice(s) == "Placed 4 clips."
     s.error = 5
     assert notice(s).starts_with("Playback failed")
+}
+
+test "takes keep their names and colours when an earlier one is gone" {
+    let s = sample_day()
+    s.samples[0].number = 3
+    s.samples[1].number = 8
+    assert take(s, 0) == "TAKE 03" && take(s, 1) == "TAKE 08"
+    assert ink_of(s, 0) == COLORS[2] && ink_of(s, 1) == COLORS[1]
+}
+
+test "deleting a sample says how many clips go with it" {
+    let s = sample_day()
+    assert loss(s, 0) == "ITS CLIP ON THE TIMELINE GOES TOO."
+    s.clips.push(Clip { sample: 0, ..s.clips[1] })
+    assert uses(s, 0) == 2 && loss(s, 0) == "ITS 2 CLIPS ON THE TIMELINE GO TOO."
+    assert uses(s, 2) == 0 && loss(s, 2) == "NO CLIPS USE IT."
 }

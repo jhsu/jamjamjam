@@ -7,6 +7,10 @@ priv extern service Audio {
     fn set_status(status: u64) -> u64 = "jam_set_status"
     fn today() -> u64 = "jam_today"
     fn count(bin: u64) -> u64 = "jam_count"
+    fn listen(i: u64) -> u64 = "jam_listen"
+    fn listening() -> u64 = "jam_listening"
+    fn hush() = "jam_hush"
+    fn remove_sample(i: u64) -> u64 = "jam_remove_sample"
     fn info(i: u64, field: u64) -> f64 = "jam_info"
     fn peak(sample: u64, index: u64) -> f64 = "jam_peak"
     fn edit(op: u64, i: u64, at: f64, lane: u64, from: f64, length: f64) -> u64 = "jam_edit"
@@ -59,6 +63,8 @@ priv extern service Audio {
     mute: bool
 }
 priv struct Sample {
+    /// Its take number, which it keeps when others are removed.
+    number: u64
     length: f64
     peaks: Vec<f32>
 }
@@ -159,6 +165,12 @@ priv struct Studio {
     exporting: u64 = 0
     exported: bool = false
     sel: Option<u64> = .None
+    /// The sample being heard by itself.
+    listening: Option<u64> = .None
+    /// Whether a ListenTick is on its way.
+    listen_tick: bool = false
+    /// The sample to delete, while asking whether to.
+    removing: Option<u64> = .None
     hover: Option<u64> = .None
     drag: Option<Drag> = .None
     trim: Option<Trim> = .None
@@ -187,6 +199,11 @@ priv struct Studio {
     Stop
     Tick(u64)
     Add(u64)
+    /// Hear a sample by itself, or stop hearing it.
+    Listen(u64)
+    ListenTick
+    AskRemove(u64)
+    Remove
     Mute(u64)
     MuteSel
     Statuses
@@ -507,7 +524,7 @@ priv fn refresh(mut s: Studio) needs { Audio } {
     for i in s.samples.len()..Audio.count(1) {
         let peaks: Vec<f32> = []
         for j in 0..512u64 { peaks.push(Audio.peak(i, j).to_f32()) }
-        s.samples.push(Sample { length: Audio.info(i, 4), peaks: move peaks })
+        s.samples.push(Sample { number: Audio.info(i, 9).to_u64(), length: Audio.info(i, 4), peaks: move peaks })
     }
     for i in 0..Audio.count(0) {
         let c = Clip {
@@ -562,7 +579,7 @@ priv fn show_koala(mut s: Studio, mut cmds: ui.Cmds<Msg>) needs { Audio } {
 }
 
 priv fn select_day(mut s: Studio, day: u64) needs { Audio } {
-    s = Studio { day, snap: s.snap, koala: s.koala, watching: s.watching, agents: s.agents }
+    s = Studio { day, snap: s.snap, koala: s.koala, watching: s.watching, agents: s.agents, listen_tick: s.listen_tick }
     list_inputs(mut s)
     s.error = Audio.open(day)
     if s.error == 0 { refresh(mut s); if Audio.koala_bad() == 1 { s.error = 14 } } else { list_days(mut s) }
@@ -574,7 +591,19 @@ priv fn select_day(mut s: Studio, day: u64) needs { Audio } {
     if s.end > s.span { fit(mut s) }
 }
 
+priv fn hush(mut s: Studio) needs { Audio } {
+    if s.listening is .Some(_) { Audio.hush() }
+    s.listening = .None
+}
+/// Wait for the sample being heard to end.
+priv fn watch_listening(mut s: Studio, mut cmds: ui.Cmds<Msg>) {
+    if s.listen_tick || s.listening is .None { return }
+    s.listen_tick = true
+    cmds.after(std.time.millis(100), .ListenTick)
+}
+
 priv fn stop(mut s: Studio) needs { Audio } {
+    hush(mut s)
     if s.playing {
         s.head = if s.recording { s.origin } else { Audio.time() }
         s.error = Audio.stop()
@@ -589,6 +618,7 @@ priv fn stop(mut s: Studio) needs { Audio } {
 
 priv fn start(mut s: Studio, record: bool, mut cmds: ui.Cmds<Msg>) needs { Audio } {
     if !record && s.end == 0.0 { return }
+    hush(mut s)
     if !record { s.head = start_point(s) }
     s.origin = s.head
     s.error = Audio.start(s.head, if record { 1 } else { 0 })
@@ -616,6 +646,26 @@ priv fn change(mut s: Studio, op: u64, i: u64, at: f64, lane: u64, from: f64, le
     s.error = Audio.edit(op, i, at, lane, from, length)
     refresh(mut s)
     check_edit(mut s)
+}
+
+/// How many clips play a sample.
+priv fn uses(s: Studio, sample: u64) -> u64 {
+    let n = 0u64
+    for c in s.clips { if c.sample == sample { n += 1 } }
+    n
+}
+priv fn remove_sample(mut s: Studio, i: u64) needs { Audio } {
+    // Clips change places in the list, so hold on to the selected one by its number.
+    let held: Option<u64> = if s.sel is .Some(k) && k < s.clips.len() { .Some(Audio.info(k, 8).to_u64()) } else { .None }
+    // Samples change places too.
+    hush(mut s)
+    let result = Audio.remove_sample(i)
+    s.samples.clear()
+    // A WAV left behind is no reason to stop playing.
+    s.error = if result == 16 { 0 } else { result }
+    keep_up(mut s, held)
+    check_edit(mut s)
+    if s.error == 0 { s.error = result }
 }
 
 priv fn check_edit(mut s: Studio) needs { Audio } {
@@ -700,6 +750,12 @@ priv fn on(mut s: Studio, msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Audio } {
     if msg is .KoalaTick {
         s.watching = false
         watch_koala(mut s, mut cmds)
+        return
+    }
+    if msg is .ListenTick {
+        s.listen_tick = false
+        if Audio.listening() == 0 { hush(mut s) }
+        watch_listening(mut s, mut cmds)
         return
     }
     if msg is .Agent { answer_agents(mut s, mut cmds); return }
@@ -795,6 +851,21 @@ priv fn on(mut s: Studio, msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Audio } {
             edit(mut s, 0, i, at, lane)
             s.sel = .Some(s.clips.len() - 1)
         }
+        .Listen(i) => {
+            if s.recording || s.pending || i >= s.samples.len() { return }
+            let again = s.listening is .Some(k) && k == i
+            stop(mut s)
+            if again { return }
+            s.error = Audio.listen(i)
+            if s.error == 0 { s.listening = .Some(i) }
+            watch_listening(mut s, mut cmds)
+        }
+        .AskRemove(i) => { if busy(s) == 0 && i < s.samples.len() { s.removing = .Some(i) } }
+        .Remove => {
+            let .Some(i) = s.removing else { return }
+            s.removing = .None
+            if busy(s) == 0 { remove_sample(mut s, i) }
+        }
         .Mute(lane) => {
             // Muting updates the running mix, so playback does not restart.
             if s.recording { return }
@@ -821,7 +892,7 @@ priv fn on(mut s: Studio, msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Audio } {
             s.drag = .Some(Drag { from_bin: true, i: sample, length: s.samples[sample].length, x, y })
         }
         .Drag(p) => carry(mut s, p)
-        .Cancel => { s.menu = false; s.agent_menu = false; loop_cancel(mut s); s.drag = .None; s.trim = .None; s.sel = .None; if s.scrub { s.scrub = false; s.resume = false } }
+        .Cancel => { if s.removing is .Some(_) { s.removing = .None; return }; s.menu = false; s.agent_menu = false; loop_cancel(mut s); s.drag = .None; s.trim = .None; s.sel = .None; if s.scrub { s.scrub = false; s.resume = false } }
         .Drop => {
             let .Some(d) = s.drag else { return }
             s.drag = .None
@@ -958,7 +1029,7 @@ priv fn on(mut s: Studio, msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Audio } {
             if s.from_koala { show_koala(mut s, mut cmds) }
         }
         .Koala => show_koala(mut s, mut cmds)
-        .KoalaTick => {}
+        .KoalaTick | .ListenTick => {}
         .Agent => {}
         .AgentMenu => { s.agent_menu = !s.agent_menu }
         .Agents(want) => {
